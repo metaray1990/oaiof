@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows 11 (x64)
+    name: Build Windows 11 (x64 MSI)
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -26,21 +26,28 @@ jobs:
         shell: pwsh
         run: .\build\Release\oaiof_tests.exe
 
-      - name: Package Windows Release Zip
+      - name: Install WiX CLI
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 7.0.0
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Package Windows MSI Installer
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
-          Copy-Item build/Release/oaiof.exe, build/Release/oaiof-mcp.exe, README.md, MCP_SPEC.md, LICENSE dist/stage/
-          Compress-Archive -Path dist/stage/* -DestinationPath "dist/oaiof-$tag-windows-x64.zip" -Force
+          $msiVer = $tag -replace '^v', ''
+          if ($msiVer -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { $msiVer = "0.2.0" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          wix build --acceptEula wix7 -arch x64 -pdbtype none -d Version=$msiVer -d BinDir=build\Release -d RootDir=. installer\windows\oaiof.wxs -out "dist/oaiof-$tag-windows-x64.msi"
 
       - uses: actions/upload-artifact@v4
         with:
           name: oaiof-windows
-          path: dist/oaiof-${{ github.ref_name }}-windows-x64.zip
+          path: dist/oaiof-${{ github.ref_name }}-windows-x64.msi
 
   build-linux:
-    name: Build Linux Ubuntu (x64)
+    name: Build Linux Ubuntu (amd64 .deb)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -58,26 +65,11 @@ jobs:
       - name: Run Tests
         run: ./build_linux/oaiof_tests
 
-      - name: Package Linux Tarball & .deb
+      - name: Package Linux .deb
         run: |
           TAG="${{ github.ref_name }}"
           DEB_VER="${TAG#v}"
           if [[ ! "$DEB_VER" =~ ^[0-9] ]]; then DEB_VER="0.2.0"; fi
-
-          mkdir -p dist/tar_stage/res
-          cp build_linux/oaiof build_linux/oaiof-mcp README.md MCP_SPEC.md LICENSE dist/tar_stage/
-          cp res/metaray.svg res/oaiof.png dist/tar_stage/res/
-          cat > dist/tar_stage/oaiof.desktop <<'EOF'
-          [Desktop Entry]
-          Name=oaiof (Open AI Office)
-          Comment=Lightweight Cross-Platform AI-Ready Office Suite
-          Exec=oaiof %F
-          Icon=oaiof
-          Terminal=false
-          Type=Application
-          Categories=Office;WordProcessor;
-          EOF
-          tar -czf "dist/oaiof-${TAG}-linux-x64.tar.gz" -C dist/tar_stage .
 
           mkdir -p dist/deb_pkg/DEBIAN
           mkdir -p dist/deb_pkg/usr/local/bin
@@ -114,12 +106,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: oaiof-linux
-          path: |
-            dist/oaiof-${{ github.ref_name }}-linux-x64.tar.gz
-            dist/oaiof-${{ github.ref_name }}-linux-amd64.deb
+          path: dist/oaiof-${{ github.ref_name }}-linux-amd64.deb
 
   build-android:
-    name: Build Android (APK)
+    name: Build Android (Signed APK)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -133,24 +123,40 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Generate Release Signing Keystore
+        run: |
+          KEYSTORE_PATH="${{ runner.temp }}/oaiof-release.jks"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE_PATH" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias oaiof \
+            -storepass "oaiof-community-release" \
+            -keypass "oaiof-community-release" \
+            -dname "CN=oaiof, OU=Community, O=oaiof, L=Unknown, ST=Unknown, C=US"
+
       - name: Build Android Release APK
         working-directory: platforms/android
+        env:
+          OAIOF_KEYSTORE_PATH: ${{ runner.temp }}/oaiof-release.jks
+          OAIOF_KEYSTORE_PASS: oaiof-community-release
+          OAIOF_KEY_ALIAS: oaiof
+          OAIOF_KEY_PASS: oaiof-community-release
         run: gradle assembleRelease --no-daemon
 
       - name: Collect APK
         run: |
           mkdir -p dist
-          cp platforms/android/app/build/outputs/apk/release/app-release-unsigned.apk \
-             "dist/oaiof-${{ github.ref_name }}-android-unsigned.apk"
+          cp platforms/android/app/build/outputs/apk/release/app-release.apk \
+             "dist/oaiof-${{ github.ref_name }}-android.apk"
 
       - uses: actions/upload-artifact@v4
         with:
           name: oaiof-android
-          path: dist/oaiof-${{ github.ref_name }}-android-unsigned.apk
+          path: dist/oaiof-${{ github.ref_name }}-android.apk
 
   build-ios:
-    name: Build iOS (xcarchive)
-    runs-on: macos-14
+    name: Build iOS (IPA)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -169,21 +175,22 @@ jobs:
             -archivePath build/Oaiof.xcarchive \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Package xcarchive
+      - name: Package Unsigned IPA
         run: |
-          mkdir -p dist
-          (cd platforms/ios/build && zip -r "../../../dist/oaiof-${{ github.ref_name }}-ios-unsigned.xcarchive.zip" Oaiof.xcarchive)
+          mkdir -p dist ios_ipa_stage/Payload
+          cp -a platforms/ios/build/Oaiof.xcarchive/Products/Applications/Oaiof.app ios_ipa_stage/Payload/
+          (cd ios_ipa_stage && zip -ry "../dist/oaiof-${{ github.ref_name }}-ios-unsigned.ipa" Payload)
 
       - uses: actions/upload-artifact@v4
         with:
           name: oaiof-ios
-          path: dist/oaiof-${{ github.ref_name }}-ios-unsigned.xcarchive.zip
+          path: dist/oaiof-${{ github.ref_name }}-ios-unsigned.ipa
 
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
     needs: [build-windows, build-linux, build-android, build-ios]
-    if: always() && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success')
+    if: always() && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-android.result == 'success' || needs.build-ios.result == 'success')
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -193,5 +200,9 @@ jobs:
       - name: Publish Release Assets
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*
+          files: |
+            artifacts/*.msi
+            artifacts/*.deb
+            artifacts/*.apk
+            artifacts/*.ipa
           generate_release_notes: true

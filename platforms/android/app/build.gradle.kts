@@ -24,9 +24,30 @@ android {
         }
     }
 
+    val keystorePath = System.getenv("OAIOF_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val keystoreFile = keystorePath?.let { p ->
+        val f = file(p)
+        if (f.exists()) f else rootProject.file(p)
+    }?.takeIf { it.exists() }
+
+    signingConfigs {
+        if (keystoreFile != null) {
+            create("release") {
+                storeFile = keystoreFile
+                storePassword = System.getenv("OAIOF_KEYSTORE_PASS") ?: ""
+                keyAlias = System.getenv("OAIOF_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("OAIOF_KEY_PASS")?.takeIf { it.isNotEmpty() }
+                    ?: (System.getenv("OAIOF_KEYSTORE_PASS") ?: "")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (keystoreFile != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

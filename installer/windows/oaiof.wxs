@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?ifndef Version ?>
+  <?define Version = "0.2.0" ?>
+<?endif?>
+<?ifndef RootDir ?>
+  <?define RootDir = "." ?>
+<?endif?>
+<?ifndef BinDir ?>
+  <?define BinDir = "$(var.RootDir)\build\Release" ?>
+<?endif?>
+
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="oaiof (Open AI Office)"
+           Manufacturer="metaray1990"
+           Version="$(var.Version)"
+           UpgradeCode="38711745-01A5-4612-A8AB-65D7DD54A394"
+           Scope="perMachine">
+    <SummaryInformation Description="oaiof (Open AI Office) - Lightweight Cross-Platform Office Suite &amp; MCP Server" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="OaiofIcon.ico" SourceFile="$(var.RootDir)\res\oaiof.ico" />
+    <Property Id="ARPPRODUCTICON" Value="OaiofIcon.ico" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="oaiof" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="OaiofExeComponent">
+        <File Id="OaiofExe" Source="$(var.BinDir)\oaiof.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut"
+                    Directory="ProgramMenuFolder"
+                    Name="oaiof - Open AI Office"
+                    Description="oaiof (Open AI Office)"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="OaiofIcon.ico"
+                    Advertise="yes" />
+          <Shortcut Id="DesktopShortcut"
+                    Directory="DesktopFolder"
+                    Name="oaiof - Open AI Office"
+                    Description="oaiof (Open AI Office)"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="OaiofIcon.ico"
+                    Advertise="yes" />
+        </File>
+      </Component>
+
+      <Component Id="OaiofMcpExeComponent">
+        <File Id="OaiofMcpExe" Source="$(var.BinDir)\oaiof-mcp.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="LicenseComponent">
+        <File Id="LicenseFile" Source="$(var.RootDir)\LICENSE" KeyPath="yes" />
+      </Component>
+
+      <Component Id="ReadmeComponent">
+        <File Id="ReadmeFile" Source="$(var.RootDir)\README.md" KeyPath="yes" />
+      </Component>
+
+      <Component Id="McpSpecComponent">
+        <File Id="McpSpecFile" Source="$(var.RootDir)\MCP_SPEC.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="oaiof (Open AI Office)" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+  </Package>
+</Wix>
