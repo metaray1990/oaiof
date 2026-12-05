@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>oaiof - Open AI Office</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='18 18 164 164'%3E%3Cpath d='M46.3 102.4 A40 40 0 0 1 97.6 153.7' fill='none' stroke='%23141A4A' stroke-width='6' stroke-linecap='round'/%3E%3Cpath d='M38.1 79.9 A64 64 0 0 1 120.1 161.9' fill='none' stroke='%23141A4A' stroke-width='5' stroke-linecap='round' stroke-dasharray='7 17'/%3E%3Cpolygon points='76.9,128.7 166,34 71.3,123.1' fill='%231FA8FF'/%3E%3Ccircle cx='60' cy='140' r='13' fill='%23141A4A'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg-app: #eef1f6;
+    --bg-bar: #ffffff;
+    --border: #e2e8f0;
+    --primary: #2563eb;
+    --primary-soft: #dbeafe;
+    --primary-hover: #eff6ff;
+    --text: #1e293b;
+    --muted: #64748b;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, -apple-system, sans-serif;
+    background: var(--bg-app); color: var(--text);
+  }
+  .app-shell {
+    display: flex; flex-direction: column; height: 100vh; height: 100dvh;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .toolbar-wrap {
+    background: var(--bg-bar);
+    border-bottom: 1px solid var(--border);
+    padding: 4px 10px;
+    user-select: none;
+  }
+  .tb-row {
+    display: flex; align-items: center; gap: 4px; flex-wrap: nowrap;
+    overflow-x: auto; scrollbar-width: none; padding: 3px 0;
+  }
+  .tb-row::-webkit-scrollbar { display: none; }
+  .tb-sep {
+    width: 1px; height: 20px; background: var(--border); margin: 0 4px; flex-shrink: 0;
+  }
+  .btn {
+    border: 1px solid transparent; background: transparent; color: var(--text);
+    border-radius: 5px; padding: 4px 9px; font-size: 13px; cursor: pointer;
+    white-space: nowrap; flex-shrink: 0; line-height: 1.3;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .btn:hover { background: var(--primary-hover); border-color: #bfdbfe; }
+  .btn.active { background: var(--primary-soft); border-color: #93c5fd; color: #1d4ed8; font-weight: 600; }
+  .btn.primary { background: var(--primary); color: #fff; }
+  .btn.primary:hover { background: #1d4ed8; }
+  select.ctrl {
+    border: 1px solid #cbd5e1; border-radius: 5px; background: #f8fafc;
+    color: var(--text); padding: 3px 6px; font-size: 13px; height: 28px; flex-shrink: 0;
+  }
+  input[type="color"].color-pick {
+    width: 28px; height: 26px; padding: 1px; border: 1px solid #cbd5e1;
+    border-radius: 4px; background: #fff; cursor: pointer; flex-shrink: 0;
+  }
+  .tab-bar {
+    display: flex; align-items: center; gap: 3px;
+    background: #f8fafc; border-bottom: 1px solid var(--border);
+    padding: 4px 10px 0 10px; overflow-x: auto; scrollbar-width: none;
+  }
+  .tab-bar::-webkit-scrollbar { display: none; }
+  .tab {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: #e2e8f0; color: #475569; padding: 6px 12px;
+    border-top-left-radius: 6px; border-top-right-radius: 6px;
+    font-size: 13px; cursor: pointer; white-space: nowrap; flex-shrink: 0;
+  }
+  .tab.active { background: var(--bg-app); color: #1d4ed8; font-weight: 600; border: 1px solid var(--border); border-bottom: none; }
+  .tab-close { font-size: 14px; color: #64748b; padding: 0 2px; border-radius: 3px; }
+  .tab-close:hover { background: #cbd5e1; color: #0f172a; }
+  .tab-add { margin-left: 4px; margin-bottom: 4px; }
+
+  .canvas-scroll {
+    flex: 1; overflow: auto; padding: 20px 16px; display: flex; justify-content: center; align-items: flex-start;
+  }
+  .paper {
+    width: 100%; max-width: 820px; min-height: 980px; background: #ffffff;
+    border: 1px solid #d5dce6; box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+    padding: 44px 52px; outline: none; transform-origin: top center;
+    font-size: 12pt; line-height: 1.55; color: #1e293b;
+  }
+  .paper table { border-collapse: collapse; width: 100%; margin: 10pt 0; }
+  .paper td, .paper th { border: 1px solid #d9e1f2; padding: 6px 8px; vertical-align: middle; }
+  .paper img { max-width: 100%; height: auto; }
+  .paper h1 { font-size: 17pt; color: #17365d; margin: 12pt 0 6pt 0; }
+  .paper h2 { font-size: 13pt; color: #2f75b5; margin: 10pt 0 5pt 0; }
+  .paper h3 { font-size: 12pt; color: #1e293b; margin: 8pt 0 4pt 0; }
+
+  .status-bar {
+    background: var(--bg-bar); border-top: 1px solid var(--border);
+    padding: 4px 12px; display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; color: var(--muted); gap: 10px; flex-wrap: nowrap;
+  }
+  .status-group { display: flex; align-items: center; gap: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Modals & Floating Panels */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(15, 23, 42, 0.32);
+    display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: #fff; border-radius: 10px; border: 1px solid var(--border);
+    box-shadow: 0 14px 34px rgba(15, 23, 42, 0.18); width: 100%; max-width: 440px; padding: 18px;
+  }
+  .modal h3 { margin: 0 0 12px 0; font-size: 16px; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; font-size: 13px; }
+  .field input, .field select {
+    padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px;
+  }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+  .toast {
+    position: fixed; bottom: 42px; right: 18px; background: #0f172a; color: #fff;
+    padding: 8px 14px; border-radius: 8px; font-size: 13px; opacity: 0; pointer-events: none;
+    transition: opacity 0.2s; z-index: 80;
+  }
+  .toast.show { opacity: 0.94; }
+
+  @media (max-width: 768px) {
+    .canvas-scroll { padding: 8px 4px; }
+    .paper { padding: 20px 16px; min-height: 75vh; border-left: none; border-right: none; }
+    .btn { padding: 6px 10px; font-size: 14px; }
+    .status-hide-sm { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <div class="toolbar-wrap">
+    <div class="tb-row">
+      <span title="oaiof - Open AI Office" style="display:inline-flex;align-items:center;gap:6px;padding:2px 6px 2px 2px;margin-right:2px;flex-shrink:0;">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="18 18 164 164" width="22" height="22" aria-label="oaiof Logo">
+          <path d="M46.3 102.4 A40 40 0 0 1 97.6 153.7" fill="none" stroke="#141A4A" stroke-width="6" stroke-linecap="round"/>
+          <path d="M38.1 79.9 A64 64 0 0 1 120.1 161.9" fill="none" stroke="#141A4A" stroke-width="5" stroke-linecap="round" stroke-dasharray="7 17"/>
+          <polygon points="76.9,128.7 166,34 71.3,123.1" fill="#1FA8FF"/>
+          <circle cx="60" cy="140" r="13" fill="#141A4A"/>
+        </svg>
+      </span>
+      <button class="btn" id="btnNew">新建</button>
+      <button class="btn" id="btnOpen">打开</button>
+      <button class="btn primary" id="btnSave">保存</button>
+      <button class="btn" id="btnSaveAs">另存为</button>
+      <div class="tb-sep"></div>
+      <button class="btn" id="btnUndo" title="撤销">撤销</button>
+      <button class="btn" id="btnRedo" title="重做">重做</button>
+      <div class="tb-sep"></div>
+      <button class="btn" id="btnFind">查找替换</button>
+      <button class="btn" id="btnInsertTable">插入表格</button>
+      <button class="btn" id="btnInsertImg">插入图片</button>
+      <div class="tb-sep"></div>
+      <button class="btn" id="btnPdf">导出 PDF</button>
+      <button class="btn" id="btnConvert">格式转换</button>
+    </div>
+    <div class="tb-row">
+      <select class="ctrl" id="selHeading" title="段落样式">
+        <option value="p">正文</option>
+        <option value="h1">标题 1</option>
+        <option value="h2">标题 2</option>
+        <option value="h3">标题 3</option>
+      </select>
+      <select class="ctrl" id="selFont" title="字体">
+        <option value="Microsoft YaHei">微软雅黑</option>
+        <option value="SimSun">宋体</option>
+        <option value="SimHei">黑体</option>
+        <option value="KaiTi">楷体</option>
+        <option value="PingFang SC">苹方 (PingFang)</option>
+        <option value="Noto Sans CJK SC">思源黑体</option>
+        <option value="Consolas">Consolas</option>
+        <option value="Arial">Arial</option>
+        <option value="Times New Roman">Times New Roman</option>
+      </select>
+      <select class="ctrl" id="selSize" title="字号">
+        <option value="9">9 pt</option>
+        <option value="10">10 pt</option>
+        <option value="10.5">10.5 pt</option>
+        <option value="11">11 pt</option>
+        <option value="12" selected>12 pt</option>
+        <option value="14">14 pt</option>
+        <option value="16">16 pt</option>
+        <option value="18">18 pt</option>
+        <option value="22">22 pt</option>
+        <option value="26">26 pt</option>
+        <option value="32">32 pt</option>
+      </select>
+      <div class="tb-sep"></div>
+      <button class="btn" id="btnBold" style="font-weight:700">B</button>
+      <button class="btn" id="btnItalic" style="font-style:italic">I</button>
+      <button class="btn" id="btnUnder" style="text-decoration:underline">U</button>
+      <button class="btn" id="btnStrike" style="text-decoration:line-through">S</button>
+      <label title="文字颜色" style="display:inline-flex;align-items:center;gap:2px;font-size:12px;">
+        字色<input type="color" class="color-pick" id="pickFg" value="#1e293b">
+      </label>
+      <label title="高亮底色" style="display:inline-flex;align-items:center;gap:2px;font-size:12px;">
+        高亮<input type="color" class="color-pick" id="pickBg" value="#fef08a">
+      </label>
+      <button class="btn" id="btnClearFmt">清除格式</button>
+      <div class="tb-sep"></div>
+      <button class="btn" id="btnAlignL">左对齐</button>
+      <button class="btn" id="btnAlignC">居中</button>
+      <button class="btn" id="btnAlignR">右对齐</button>
+      <button class="btn" id="btnAlignJ">两端</button>
+      <div class="tb-sep"></div>
+      <button class="btn" id="btnBullet">• 列表</button>
+      <button class="btn" id="btnNumber">1. 编号</button>
+    </div>
+  </div>
+
+  <div class="tab-bar" id="tabBar">
+    <button class="btn tab-add" id="btnTabAdd">+ 新建</button>
+  </div>
+
+  <div class="canvas-scroll" id="canvasScroll">
+    <div class="paper" id="editor" contenteditable="true" spellcheck="false"></div>
+  </div>
+
+  <div class="status-bar">
+    <div class="status-group">
+      <span id="statusPlatform">oaiof Cross-Platform</span>
+      <span>|</span>
+      <span id="statusPath">未命名文档 1</span>
+    </div>
+    <div class="status-group">
+      <span id="statusStats">字数: 0 | 段落: 0</span>
+      <span class="status-hide-sm">|</span>
+      <input class="status-hide-sm" type="range" id="zoomRange" min="50" max="200" value="100" style="width:90px;">
+      <span class="status-hide-sm" id="zoomLabel">100%</span>
+    </div>
+  </div>
+</div>
+
+<!-- Find & Replace Modal -->
+<div class="modal-backdrop" id="findModal">
+  <div class="modal">
+    <h3>查找与替换</h3>
+    <div class="field"><label>查找内容</label><input id="findInput" type="text" placeholder="输入关键词..."></div>
+    <div class="field"><label>替换为</label><input id="replaceInput" type="text" placeholder="输入替换内容..."></div>
+    <div class="modal-actions">
+      <button class="btn" id="doFindNext">查找下一个</button>
+      <button class="btn" id="doReplaceOne">替换</button>
+      <button class="btn primary" id="doReplaceAll">全部替换</button>
+      <button class="btn" id="closeFindModal">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- Format Convert Modal -->
+<div class="modal-backdrop" id="convertModal">
+  <div class="modal">
+    <h3>文档格式转换</h3>
+    <div class="field">
+      <label>目标格式（转换当前活动文档）</label>
+      <select id="convTargetExt">
+        <option value=".docx">Word 文档 (.docx)</option>
+        <option value=".pdf">PDF 文档 (.pdf)</option>
+        <option value=".rtf">RTF 富文本 (.rtf)</option>
+        <option value=".html">网页文件 (.html)</option>
+        <option value=".md">Markdown 文档 (.md)</option>
+        <option value=".txt">纯文本 (.txt)</option>
+      </select>
+    </div>
+    <div class="modal-actions">
+      <button class="btn primary" id="doConvertCurrent">另存并转换当前文档</button>
+      <button class="btn" id="doConvertDiskFile">选择本地文件互转...</button>
+      <button class="btn" id="closeConvertModal">关闭</button>
+    </div>
+  </div>
+</div>
+
+<input type="file" id="hiddenFileImg" accept="image/png,image/jpeg" style="display:none">
+<input type="file" id="hiddenFallbackOpen" accept=".docx,.rtf,.html,.htm,.md,.txt" style="display:none">
+<div class="toast" id="toast"></div>
+
+<script>
+(function() {
+  const editor = document.getElementById('editor');
+  const tabBar = document.getElementById('tabBar');
+  const btnTabAdd = document.getElementById('btnTabAdd');
+  const statusPath = document.getElementById('statusPath');
+  const statusStats = document.getElementById('statusStats');
+  const statusPlatform = document.getElementById('statusPlatform');
+  const zoomRange = document.getElementById('zoomRange');
+  const zoomLabel = document.getElementById('zoomLabel');
+
+  let tabs = [];
+  let activeId = null;
+  let untitledSeq = 0;
+  let reqSeq = 0;
+  const pendingReqs = new Map();
+
+  function showToast(msg) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => t.classList.remove('show'), 2600);
+  }
+
+  function hasNativeHost() {
+    return Boolean(
+      (window.chrome && window.chrome.webview) ||
+      (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.oaiof) ||
+      window.oaiofAndroid
+    );
+  }
+
+  function postToHost(payload) {
+    const json = JSON.stringify(payload);
+    if (window.chrome && window.chrome.webview) {
+      window.chrome.webview.postMessage(json);
+    } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.oaiof) {
+      window.webkit.messageHandlers.oaiof.postMessage(json);
+    } else if (window.oaiofAndroid && typeof window.oaiofAndroid.postMessage === 'function') {
+      window.oaiofAndroid.postMessage(json);
+    }
+  }
+
+  function nextReqId(cb) {
+    const id = 'req_' + (++reqSeq);
+    if (cb) pendingReqs.set(id, cb);
+    return id;
+  }
+
+  function currentTab() {
+    return tabs.find(t => t.id === activeId) || null;
+  }
+
+  function syncActiveTabContent() {
+    const cur = currentTab();
+    if (cur) cur.html = editor.innerHTML;
+  }
+
+  function renderTabs() {
+    Array.from(tabBar.querySelectorAll('.tab')).forEach(el => el.remove());
+    tabs.forEach(tab => {
+      const el = document.createElement('div');
+      el.className = 'tab' + (tab.id === activeId ? ' active' : '');
+      const lbl = document.createElement('span');
+      lbl.textContent = tab.title + (tab.modified ? ' *' : '');
+      const cls = document.createElement('span');
+      cls.className = 'tab-close';
+      cls.textContent = '×';
+      cls.onclick = (e) => { e.stopPropagation(); closeTab(tab.id); };
+      el.onclick = () => selectTab(tab.id);
+      el.appendChild(lbl);
+      el.appendChild(cls);
+      tabBar.insertBefore(el, btnTabAdd);
+    });
+    const cur = currentTab();
+    statusPath.textContent = cur ? (cur.path || cur.title) : '';
+  }
+
+  function computeStatsClient(text) {
+    if (!text) return { words: 0, paragraphs: 0 };
+    const cjk = (text.match(/[\u4e00-\u9fff\u3400-\u4dbf]/g) || []).length;
+    const latin = (text.replace(/[\u4e00-\u9fff\u3400-\u4dbf]/g, ' ').match(/[A-Za-z0-9_]+(?:['’-][A-Za-z0-9_]+)*/g) || []).length;
+    const paras = text.split(/\r?\n/).filter(l => l.trim().length > 0).length;
+    return { words: cjk + latin, paragraphs: paras };
+  }
+
+  function updateStats() {
+    const st = computeStatsClient(editor.innerText || '');
+    statusStats.textContent = `字数: ${st.words} | 段落: ${st.paragraphs}`;
+  }
+
+  function newTab(title, path, html) {
+    syncActiveTabContent();
+    const id = 'tab_' + (++untitledSeq);
+    const tab = {
+      id,
+      title: title || ('未命名文档 ' + untitledSeq),
+      path: path || '',
+      html: html || '<p><br></p>',
+      modified: false
+    };
+    tabs.push(tab);
+    selectTab(id);
+    return tab;
+  }
+
+  function selectTab(id) {
+    syncActiveTabContent();
+    activeId = id;
+    const cur = currentTab();
+    if (cur) {
+      editor.innerHTML = cur.html;
+    }
+    renderTabs();
+    updateStats();
+  }
+
+  function closeTab(id) {
+    const idx = tabs.findIndex(t => t.id === id);
+    if (idx < 0) return;
+    tabs.splice(idx, 1);
+    if (tabs.length === 0) {
+      newTab();
+    } else if (activeId === id) {
+      const next = tabs[Math.min(idx, tabs.length - 1)];
+      activeId = next.id;
+      editor.innerHTML = next.html;
+    }
+    renderTabs();
+    updateStats();
+  }
+
+  editor.addEventListener('input', () => {
+    const cur = currentTab();
+    if (cur && !cur.modified) {
+      cur.modified = true;
+      renderTabs();
+    }
+    updateStats();
+  });
+
+  function exec(cmd, val = null) {
+    editor.focus();
+    document.execCommand(cmd, false, val);
+    const cur = currentTab();
+    if (cur) cur.modified = true;
+    renderTabs();
+    updateStats();
+  }
+
+  function applyInlineStyle(prop, value) {
+    editor.focus();
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+    const range = sel.getRangeAt(0);
+    if (range.collapsed) return;
+    const span = document.createElement('span');
+    span.style[prop] = value;
+    try {
+      span.appendChild(range.extractContents());
+      range.insertNode(span);
+      sel.removeAllRanges();
+      const nr = document.createRange();
+      nr.selectNodeContents(span);
+      sel.addRange(nr);
+    } catch (e) {}
+    const cur = currentTab();
+    if (cur) cur.modified = true;
+    renderTabs();
+  }
+
+  document.getElementById('btnNew').onclick = () => newTab();
+  btnTabAdd.onclick = () => newTab();
+  document.getElementById('btnUndo').onclick = () => exec('undo');
+  document.getElementById('btnRedo').onclick = () => exec('redo');
+  document.getElementById('btnBold').onclick = () => exec('bold');
+  document.getElementById('btnItalic').onclick = () => exec('italic');
+  document.getElementById('btnUnder').onclick = () => exec('underline');
+  document.getElementById('btnStrike').onclick = () => exec('strikeThrough');
+  document.getElementById('btnClearFmt').onclick = () => exec('removeFormat');
+  document.getElementById('btnAlignL').onclick = () => exec('justifyLeft');
+  document.getElementById('btnAlignC').onclick = () => exec('justifyCenter');
+  document.getElementById('btnAlignR').onclick = () => exec('justifyRight');
+  document.getElementById('btnAlignJ').onclick = () => exec('justifyFull');
+  document.getElementById('btnBullet').onclick = () => exec('insertUnorderedList');
+  document.getElementById('btnNumber').onclick = () => exec('insertOrderedList');
+
+  document.getElementById('selHeading').onchange = (e) => exec('formatBlock', e.target.value);
+  document.getElementById('selFont').onchange = (e) => applyInlineStyle('fontFamily', `'${e.target.value}'`);
+  document.getElementById('selSize').onchange = (e) => applyInlineStyle('fontSize', `${e.target.value}pt`);
+  document.getElementById('pickFg').oninput = (e) => exec('foreColor', e.target.value);
+  document.getElementById('pickBg').oninput = (e) => exec('hiliteColor', e.target.value);
+
+  document.getElementById('btnInsertTable').onclick = () => {
+    const html = '<table><tr><th>列 1</th><th>列 2</th></tr><tr><td>内容 1</td><td>内容 2</td></tr></table><p><br></p>';
+    exec('insertHTML', html);
+  };
+
+  document.getElementById('btnInsertImg').onclick = () => document.getElementById('hiddenFileImg').click();
+  document.getElementById('hiddenFileImg').onchange = (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => exec('insertHTML', `<img src="${reader.result}" style="max-width:100%;height:auto;">`);
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  zoomRange.oninput = (e) => {
+    const v = e.target.value;
+    zoomLabel.textContent = v + '%';
+    editor.style.transform = `scale(${v / 100})`;
+  };
+
+  // File actions via native bridge
+  document.getElementById('btnOpen').onclick = () => {
+    if (hasNativeHost()) {
+      postToHost({ action: 'openDialog', reqId: nextReqId() });
+    } else {
+      document.getElementById('hiddenFallbackOpen').click();
+    }
+  };
+  document.getElementById('hiddenFallbackOpen').onchange = async (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (!f) return;
+    const txt = await f.text();
+    newTab(f.name, f.name, f.name.endsWith('.html') ? txt : `<pre>${txt.replace(/</g,'&lt;')}</pre>`);
+    e.target.value = '';
+  };
+
+  function requestSave(isSaveAs, forcedExt) {
+    const cur = currentTab();
+    if (!cur) return;
+    syncActiveTabContent();
+    if (hasNativeHost()) {
+      postToHost({
+        action: 'saveFile',
+        reqId: nextReqId(),
+        path: cur.path || '',
+        title: cur.title,
+        html: cur.html,
+        isSaveAs: Boolean(isSaveAs),
+        forcedExt: forcedExt || ''
+      });
+    } else {
+      const blob = new Blob([cur.html], { type: 'text/html;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = (cur.title || 'document') + (forcedExt || '.html');
+      a.click();
+    }
+  }
+
+  document.getElementById('btnSave').onclick = () => requestSave(false, '');
+  document.getElementById('btnSaveAs').onclick = () => requestSave(true, '');
+  document.getElementById('btnPdf').onclick = () => {
+    const cur = currentTab();
+    if (!cur) return;
+    syncActiveTabContent();
+    if (hasNativeHost()) {
+      postToHost({ action: 'exportPdf', reqId: nextReqId(), title: cur.title, path: cur.path, html: cur.html });
+    } else {
+      window.print();
+    }
+  };
+
+  // Modals: Find & Replace
+  const findModal = document.getElementById('findModal');
+  document.getElementById('btnFind').onclick = () => {
+    findModal.classList.add('open');
+    document.getElementById('findInput').focus();
+  };
+  document.getElementById('closeFindModal').onclick = () => findModal.classList.remove('open');
+  document.getElementById('doFindNext').onclick = () => {
+    const q = document.getElementById('findInput').value;
+    if (q && !window.find(q, false, false, true)) showToast('未找到: ' + q);
+  };
+  document.getElementById('doReplaceOne').onclick = () => {
+    const q = document.getElementById('findInput').value;
+    const r = document.getElementById('replaceInput').value;
+    const sel = window.getSelection();
+    if (q && sel && sel.toString() === q) {
+      exec('insertText', r);
+    }
+    if (q) window.find(q, false, false, true);
+  };
+  document.getElementById('doReplaceAll').onclick = () => {
+    const q = document.getElementById('findInput').value;
+    const r = document.getElementById('replaceInput').value;
+    if (!q) return;
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    let count = 0;
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    nodes.forEach(n => {
+      if (n.nodeValue.includes(q)) {
+        const parts = n.nodeValue.split(q);
+        count += parts.length - 1;
+        n.nodeValue = parts.join(r);
+      }
+    });
+    if (count > 0) {
+      const cur = currentTab();
+      if (cur) cur.modified = true;
+      renderTabs();
+      updateStats();
+    }
+    showToast(`共替换 ${count} 处`);
+  };
+
+  // Modals: Convert
+  const convertModal = document.getElementById('convertModal');
+  document.getElementById('btnConvert').onclick = () => convertModal.classList.add('open');
+  document.getElementById('closeConvertModal').onclick = () => convertModal.classList.remove('open');
+  document.getElementById('doConvertCurrent').onclick = () => {
+    const ext = document.getElementById('convTargetExt').value;
+    convertModal.classList.remove('open');
+    if (ext === '.pdf') {
+      document.getElementById('btnPdf').click();
+    } else {
+      requestSave(true, ext);
+    }
+  };
+  document.getElementById('doConvertDiskFile').onclick = () => {
+    const ext = document.getElementById('convTargetExt').value;
+    convertModal.classList.remove('open');
+    if (hasNativeHost()) {
+      postToHost({ action: 'convertDialog', reqId: nextReqId(), targetExt: ext });
+    } else {
+      showToast('浏览器预览模式请先打开文件后再转换');
+    }
+  };
+
+  // Keyboard shortcuts
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault(); requestSave(e.shiftKey, '');
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      e.preventDefault(); document.getElementById('btnFind').click();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
+      e.preventDefault(); document.getElementById('btnOpen').click();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+      e.preventDefault(); newTab();
+    }
+  });
+
+  // Expose host callbacks
+  window.oaiofHost = {
+    openDocument(path, title, html) {
+      const cur = currentTab();
+      const canReuse = cur && !cur.path && !cur.modified && (editor.innerText || '').trim() === '';
+      if (canReuse) {
+        cur.path = path || '';
+        cur.title = title || cur.title;
+        cur.html = html || '<p><br></p>';
+        cur.modified = false;
+        editor.innerHTML = cur.html;
+        renderTabs();
+        updateStats();
+        document.getElementById('canvasScroll').scrollTop = 0;
+      } else {
+        newTab(title, path, html);
+        document.getElementById('canvasScroll').scrollTop = 0;
+      }
+    },
+    onFileSaved(reqId, path, title, ok, err) {
+      if (ok) {
+        const cur = currentTab();
+        if (cur) {
+          if (path) cur.path = path;
+          if (title) cur.title = title;
+          cur.modified = false;
+          renderTabs();
+        }
+        showToast('已保存: ' + (title || path));
+      } else {
+        showToast('保存失败: ' + (err || '未知错误'));
+      }
+    },
+    onExportDone(reqId, ok, msg) {
+      showToast(ok ? ('导出成功: ' + msg) : ('导出失败: ' + msg));
+    },
+    getCurrentHtml() {
+      syncActiveTabContent();
+      const cur = currentTab();
+      return cur ? cur.html : editor.innerHTML;
+    },
+    setPlatformLabel(label) {
+      statusPlatform.textContent = label || 'oaiof';
+    }
+  };
+
+  newTab();
+  if (hasNativeHost()) {
+    postToHost({ action: 'ready' });
+  }
+})();
+</script>
+</body>
+</html>

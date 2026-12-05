@@ -1,0 +1,28 @@
+name: Oaiof
+options:
+  bundleIdPrefix: com.oaiof
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  Oaiof:
+    type: application
+    platform: iOS
+    sources:
+      - path: Oaiof
+      - path: ../../src/core/document_model.cpp
+      - path: ../../src/core/oaiof_c_api.cpp
+      - path: ../../src/io/zip_io.cpp
+      - path: ../../src/io/converter.cpp
+      - path: ../../ui_web/index.html
+        buildPhase: resources
+    settings:
+      base:
+        CLANG_CXX_LANGUAGE_STANDARD: c++20
+        CLANG_CXX_LIBRARY: libc++
+        SWIFT_OBJC_BRIDGING_HEADER: Oaiof/Oaiof-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/../../src"
+          - "$(SRCROOT)/../../include"
+        INFOPLIST_FILE: Oaiof/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.oaiof.app
+        TARGETED_DEVICE_FAMILY: "1,2"
