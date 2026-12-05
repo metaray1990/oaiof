@@ -4,7 +4,7 @@ project(oaiof_android LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-get_filename_component(OAIOF_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+get_filename_component(OAIOF_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../.." ABSOLUTE)
 set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 execute_process(
