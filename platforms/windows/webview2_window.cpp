@@ -7,11 +7,14 @@
 #include <vector>
 
 #include "core/document_model.hpp"
+#include "mcp/json_lite.hpp"
 #include "oaiof_c_api.h"
 #include "oaiof_ui_html.hpp"
 #include "ui/resource_ids.hpp"
 
 #ifdef OAIOF_HAS_WEBVIEW2
+#include <shlwapi.h>
+#include <wrl.h>
 #include <WebView2.h>
 #endif
 
@@ -22,6 +25,31 @@ namespace oaiof {
 namespace {
 
 constexpr wchar_t kWv2Class[] = L"OaiofWebView2WindowClass";
+constexpr wchar_t kEditorUrl[] = L"https://oaiof.invalid/index.html";
+
+// A stable origin lets the editor opt in to local draft recovery.
+// Serve the embedded resource directly, without opening a web server.
+void load_editor(ICoreWebView2* view, ICoreWebView2Environment* env) {
+    using Microsoft::WRL::Callback;
+    using Microsoft::WRL::ComPtr;
+    auto serve = Callback<ICoreWebView2WebResourceRequestedEventHandler>(
+        [environment = ComPtr<ICoreWebView2Environment>(env)](
+            ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+            ComPtr<IStream> stream;
+            stream.Attach(SHCreateMemStream(kEmbeddedUiHtmlBytes,
+                static_cast<UINT>(sizeof(kEmbeddedUiHtmlBytes) - 1)));
+            if (!stream) return E_OUTOFMEMORY;
+            ComPtr<ICoreWebView2WebResourceResponse> response;
+            auto hr = environment->CreateWebResourceResponse(stream.Get(), 200, L"OK",
+                L"Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store", &response);
+            return FAILED(hr) ? hr : args->put_Response(response.Get());
+        });
+    EventRegistrationToken token{};
+    if (serve && SUCCEEDED(view->AddWebResourceRequestedFilter(kEditorUrl, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT)) &&
+        SUCCEEDED(view->add_WebResourceRequested(serve.Get(), &token)) &&
+        SUCCEEDED(view->Navigate(kEditorUrl))) return;
+    view->NavigateToString(utf8_to_wide(embedded_ui_html_cstr()).c_str());
+}
 
 std::string json_escape_u8(const std::string& s) {
     std::string out;
@@ -45,43 +73,6 @@ std::string json_escape_u8(const std::string& s) {
         }
     }
     return out;
-}
-
-std::string extract_json_str(const std::string& json, const std::string& key) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return {};
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return {};
-    ++pos;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
-    if (pos >= json.size() || json[pos] != '"') return {};
-    ++pos;
-    std::string out;
-    while (pos < json.size() && json[pos] != '"') {
-        if (json[pos] == '\\' && pos + 1 < json.size()) {
-            char n = json[++pos];
-            if (n == 'n') out.push_back('\n');
-            else if (n == 'r') out.push_back('\r');
-            else if (n == 't') out.push_back('\t');
-            else out.push_back(n);
-        } else {
-            out.push_back(json[pos]);
-        }
-        ++pos;
-    }
-    return out;
-}
-
-bool extract_json_bool(const std::string& json, const std::string& key) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
-    return json.compare(pos, 4, "true") == 0;
 }
 
 std::wstring get_webview2_user_data_dir() {
@@ -187,31 +178,37 @@ std::wstring open_file_dialog(HWND owner) {
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
     ofn.lpstrFilter =
-        L"支持文档 (*.docx;*.rtf;*.html;*.htm;*.md;*.txt)\0*.docx;*.rtf;*.html;*.htm;*.md;*.txt\0"
-        L"所有文件 (*.*)\0*.*\0";
+        L"所有支持的文档\0*.docx;*.xlsx;*.pptx;*.pdf;*.csv;*.tsv;*.rtf;*.html;*.htm;*.md;*.markdown;*.txt;*.docm;*.dotx;*.dotm;*.xlsm;*.xltx;*.xltm;*.pptm;*.potx;*.potm;*.ppsx;*.ppsm;*.doc;*.dot;*.odt;*.ott;*.fodt;*.wps;*.wpd;*.sxw;*.abw;*.xls;*.xlsb;*.xlt;*.ods;*.ots;*.fods;*.et;*.dbf;*.dif;*.slk;*.sxc;*.ppt;*.pot;*.pps;*.odp;*.otp;*.fodp;*.dps;*.sxi\0"
+        L"Word 与文本\0*.docx;*.doc;*.docm;*.dot;*.dotm;*.dotx;*.odt;*.rtf;*.html;*.htm;*.md;*.markdown;*.txt\0"
+        L"工作簿\0*.xlsx;*.xls;*.xlsb;*.xlsm;*.xlt;*.xltm;*.xltx;*.ods;*.csv;*.tsv\0"
+        L"演示文稿\0*.pptx;*.ppt;*.pptm;*.pot;*.potx;*.potm;*.pps;*.ppsx;*.ppsm;*.odp\0"
+        L"PDF\0*.pdf\0所有文件 (*.*)\0*.*\0";
     ofn.lpstrFile = buf;
     ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     return GetOpenFileNameW(&ofn) ? std::wstring(buf) : L"";
 }
 
-std::wstring save_file_dialog(HWND owner, const std::wstring& suggested, const wchar_t* filter, const std::wstring& default_ext) {
+std::wstring save_file_dialog(HWND owner, const std::wstring& stem, const std::wstring& ext) {
+    std::wstring filter = L"*" + ext;
+    filter.push_back(L'\0');
+    filter += L"*" + ext;
+    filter.push_back(L'\0');
     wchar_t buf[MAX_PATH]{};
-    wcsncpy_s(buf, suggested.c_str(), _TRUNCATE);
+    wcsncpy_s(buf, (stem + ext).c_str(), _TRUNCATE);
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
-    ofn.lpstrFilter = filter;
+    ofn.lpstrFilter = filter.c_str();
     ofn.lpstrFile = buf;
+    ofn.lpstrDefExt = ext.empty() ? nullptr : ext.c_str() + 1;
     ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_OVERWRITEPROMPT;
-    if (!GetSaveFileNameW(&ofn)) return L"";
-    std::wstring out = buf;
-    std::filesystem::path p(out);
-    if (!p.has_extension() && !default_ext.empty()) {
-        out += default_ext;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    while (GetSaveFileNameW(&ofn)) {
+        if (_wcsicmp(std::filesystem::path(buf).extension().c_str(), ext.c_str()) == 0) return buf;
+        MessageBoxW(owner, (L"请选择扩展名为 " + ext + L" 的文件。").c_str(), L"格式不匹配", MB_ICONWARNING);
     }
-    return out;
+    return {};
 }
 
 } // namespace
@@ -221,7 +218,7 @@ struct WebView2Window::Impl {
     ICoreWebView2Controller* controller = nullptr;
     ICoreWebView2* webview = nullptr;
     std::vector<std::wstring> pending_files;
-    bool runtime_failed = false;
+    bool ready = false;
 
     void run_js(const std::string& js_u8) {
         if (!webview) return;
@@ -247,15 +244,21 @@ struct WebView2Window::Impl {
     }
 
     void handle_web_message(const std::string& msg) {
-        std::string action = extract_json_str(msg, "action");
-        std::string req_id = extract_json_str(msg, "reqId");
+        auto data = Json::parse(msg);
+        if (!data) return;
+        std::string action = data->get_string("action");
+        std::string req_id = data->get_string("reqId");
 
         if (action == "ready") {
+            ready = true;
             run_js("window.oaiofHost.setPlatformLabel('Windows 11 (WebView2)');");
-            for (const auto& f : pending_files) {
-                open_file_in_ui(f);
-            }
+            for (const auto& f : pending_files) open_file_in_ui(f);
             pending_files.clear();
+            return;
+        }
+        if (action == "closeWindow") {
+            ready = false;
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return;
         }
 
@@ -266,27 +269,29 @@ struct WebView2Window::Impl {
         }
 
         if (action == "saveFile") {
-            std::string path_u8 = extract_json_str(msg, "path");
-            std::string title_u8 = extract_json_str(msg, "title");
-            std::string html_u8 = extract_json_str(msg, "html");
-            std::string forced_ext = extract_json_str(msg, "forcedExt");
-            bool is_save_as = extract_json_bool(msg, "isSaveAs");
-
-            std::wstring target_w = utf8_to_wide(path_u8);
-            if (target_w.empty() || is_save_as) {
-                std::wstring stem = std::filesystem::path(utf8_to_wide(title_u8.empty() ? "document" : title_u8)).stem().wstring();
-                std::wstring ext_w = forced_ext.empty() ? L".docx" : utf8_to_wide(forced_ext);
-                target_w = save_file_dialog(
-                    hwnd,
-                    stem + ext_w,
-                    L"Word 文档 (*.docx)\0*.docx\0RTF 富文本 (*.rtf)\0*.rtf\0网页文件 (*.html)\0*.html\0Markdown (*.md)\0*.md\0纯文本 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0",
-                    ext_w);
-                if (target_w.empty()) return;
+            const auto path_u8 = data->get_string("path");
+            const auto title_u8 = data->get_string("title", "document");
+            const auto html_u8 = data->get_string("html");
+            const auto source = utf8_to_wide(path_u8);
+            std::wstring target_w = source;
+            if (source.empty() || data->get_bool("isSaveAs")) {
+                const auto stem = std::filesystem::path(utf8_to_wide(title_u8)).stem().wstring();
+                const auto ext = data->get_string("forcedExt");
+                target_w = save_file_dialog(hwnd, stem, ext.empty() ? L".docx" : utf8_to_wide(ext));
+                if (target_w.empty()) {
+                    run_js("window.oaiofHost.onSaveCancelled(" + Json(req_id).dump() + ");");
+                    return;
+                }
             }
 
+            std::error_code ec;
+            if (data->get_bool("exportCopy") && !source.empty() && std::filesystem::equivalent(source, target_w, ec)) {
+                run_js("window.oaiofHost.onFileSaved(" + Json(req_id).dump() + ",'','',false,'请选择其他文件导出副本');");
+                return;
+            }
             std::string dst_u8 = wide_to_utf8(target_w);
             char* err = nullptr;
-            int rc = oaiof_save_html_to_file(html_u8.c_str(), dst_u8.c_str(), &err);
+            int rc = oaiof_save_edited_html(html_u8.c_str(), path_u8.c_str(), dst_u8.c_str(), &err);
             std::string new_title = wide_to_utf8(std::filesystem::path(target_w).filename().wstring());
             std::string js = "window.oaiofHost.onFileSaved(\"" + json_escape_u8(req_id) + "\", \"" +
                              json_escape_u8(dst_u8) + "\", \"" + json_escape_u8(new_title) + "\", " +
@@ -297,14 +302,21 @@ struct WebView2Window::Impl {
         }
 
         if (action == "exportPdf") {
-            std::string title_u8 = extract_json_str(msg, "title");
-            std::string html_u8 = extract_json_str(msg, "html");
+            const auto title_u8 = data->get_string("title");
+            const auto html_u8 = data->get_string("html");
+            const auto source = data->get_string("path");
             std::wstring stem = std::filesystem::path(utf8_to_wide(title_u8.empty() ? "document" : title_u8)).stem().wstring();
-            std::wstring pdf_w = save_file_dialog(hwnd, stem + L".pdf", L"PDF 文档 (*.pdf)\0*.pdf\0", L".pdf");
+            std::wstring pdf_w = save_file_dialog(hwnd, stem, L".pdf");
             if (pdf_w.empty()) return;
+            std::error_code ec;
+            if (!source.empty() && std::filesystem::equivalent(utf8_to_wide(source), pdf_w, ec)) {
+                run_js("window.oaiofHost.onExportDone(" + Json(req_id).dump() + ",false,'请选择其他文件导出 PDF');");
+                return;
+            }
 
             ICoreWebView2_7* wv7 = nullptr;
-            if (webview && SUCCEEDED(webview->QueryInterface(IID_PPV_ARGS(&wv7))) && wv7) {
+            // Browser printing cannot include the original embedded files.
+            if (!data->get_bool("hasMedia") && webview && SUCCEEDED(webview->QueryInterface(IID_PPV_ARGS(&wv7))) && wv7) {
                 std::string pdf_u8 = wide_to_utf8(pdf_w);
                 auto* pdf_cb = make_com_callback<ICoreWebView2PrintToPdfCompletedHandler>(
                     [this, req_id, pdf_u8](HRESULT hr, BOOL is_ok) -> HRESULT {
@@ -323,7 +335,7 @@ struct WebView2Window::Impl {
 
             char* err = nullptr;
             std::string pdf_u8 = wide_to_utf8(pdf_w);
-            int rc = oaiof_save_html_to_file(html_u8.c_str(), pdf_u8.c_str(), &err);
+            int rc = oaiof_save_edited_html(html_u8.c_str(), source.c_str(), pdf_u8.c_str(), &err);
             std::string js = "window.oaiofHost.onExportDone(\"" + json_escape_u8(req_id) + "\", " +
                              (rc == 0 ? "true" : "false") + ", \"" +
                              json_escape_u8(rc == 0 ? pdf_u8 : (err ? err : "导出失败")) + "\");";
@@ -333,13 +345,13 @@ struct WebView2Window::Impl {
         }
 
         if (action == "convertDialog") {
-            std::string target_ext = extract_json_str(msg, "targetExt");
+            std::string target_ext = data->get_string("targetExt");
             if (target_ext.empty()) target_ext = ".pdf";
             std::wstring src_w = open_file_dialog(hwnd);
             if (src_w.empty()) return;
             std::wstring ext_w = utf8_to_wide(target_ext);
             std::wstring stem = std::filesystem::path(src_w).stem().wstring();
-            std::wstring dst_w = save_file_dialog(hwnd, stem + ext_w, L"所有文件 (*.*)\0*.*\0", ext_w);
+            std::wstring dst_w = save_file_dialog(hwnd, stem, ext_w);
             if (dst_w.empty()) return;
 
             char* err = nullptr;
@@ -365,6 +377,12 @@ struct WebView2Window::Impl {
         }
         if (self) {
             switch (msg) {
+            case WM_CLOSE:
+                if (self->ready && self->webview) {
+                    self->run_js("window.oaiofHost.requestClose();");
+                    return 0;
+                }
+                break;
             case WM_SIZE:
                 if (self->controller) {
                     RECT rc{};
@@ -444,7 +462,7 @@ bool WebView2Window::create(int nCmdShow, const std::vector<std::wstring>& initi
         [this](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
             if (FAILED(hr) || !env || !IsWindow(hwnd_)) return hr;
             auto* ctrl_cb = make_com_callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                [this](HRESULT hr2, ICoreWebView2Controller* ctrl) -> HRESULT {
+                [this, environment = Microsoft::WRL::ComPtr<ICoreWebView2Environment>(env)](HRESULT hr2, ICoreWebView2Controller* ctrl) -> HRESULT {
                     if (FAILED(hr2) || !ctrl || !IsWindow(hwnd_)) return hr2;
                     impl_->controller = ctrl;
                     impl_->controller->AddRef();
@@ -469,8 +487,7 @@ bool WebView2Window::create(int nCmdShow, const std::vector<std::wstring>& initi
                         impl_->webview->add_WebMessageReceived(msg_cb, &tok);
                         msg_cb->Release();
 
-                        std::wstring ui_w = utf8_to_wide(embedded_ui_html_cstr());
-                        impl_->webview->NavigateToString(ui_w.c_str());
+                        load_editor(impl_->webview, environment.Get());
                     }
                     return S_OK;
                 });

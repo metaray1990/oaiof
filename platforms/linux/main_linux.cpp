@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "mcp/mcp_server.hpp"
+#include "mcp/json_lite.hpp"
 #include "oaiof_c_api.h"
 #include "oaiof_ui_html.hpp"
 
@@ -45,45 +46,12 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
-std::string extract_json_str(const std::string& json, const std::string& key) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return {};
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return {};
-    ++pos;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
-    if (pos >= json.size() || json[pos] != '"') return {};
-    ++pos;
-    std::string out;
-    while (pos < json.size() && json[pos] != '"') {
-        if (json[pos] == '\\' && pos + 1 < json.size()) {
-            char n = json[++pos];
-            if (n == 'n') out.push_back('\n');
-            else if (n == 'r') out.push_back('\r');
-            else if (n == 't') out.push_back('\t');
-            else out.push_back(n);
-        } else {
-            out.push_back(json[pos]);
-        }
-        ++pos;
-    }
-    return out;
-}
-
-bool extract_json_bool(const std::string& json, const std::string& key) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
-    return json.compare(pos, 4, "true") == 0;
-}
-
 void run_js(LinuxAppState* st, const std::string& script) {
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+    webkit_web_view_evaluate_javascript(st->webview, script.c_str(), -1, nullptr, nullptr, nullptr, nullptr, nullptr);
+#else
     webkit_web_view_run_javascript(st->webview, script.c_str(), nullptr, nullptr, nullptr);
+#endif
 }
 
 void open_file_in_ui(LinuxAppState* st, const std::string& path) {
@@ -111,9 +79,25 @@ std::string choose_open_file(GtkWindow* parent) {
         "打开文档", parent, GTK_FILE_CHOOSER_ACTION_OPEN,
         "取消", GTK_RESPONSE_CANCEL, "打开", GTK_RESPONSE_ACCEPT, nullptr);
     GtkFileFilter* filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "支持文档 (*.docx, *.rtf, *.html, *.md, *.txt)");
-    for (const char* pat : {"*.docx", "*.rtf", "*.html", "*.htm", "*.md", "*.txt"}) {
-        gtk_file_filter_add_pattern(filter, pat);
+    gtk_file_filter_set_name(filter, "所有支持的文档、工作簿、演示文稿和 PDF");
+    for (const char* pat : {
+            "*.docx", "*.xlsx", "*.pptx", "*.pdf", "*.csv", "*.tsv", "*.rtf", "*.html",
+            "*.htm", "*.md", "*.markdown", "*.txt", "*.docm", "*.dotx", "*.dotm", "*.xlsm",
+            "*.xltx", "*.xltm", "*.pptm", "*.potx", "*.potm", "*.ppsx", "*.ppsm", "*.doc",
+            "*.dot", "*.odt", "*.ott", "*.fodt", "*.wps", "*.wpd", "*.sxw", "*.abw",
+            "*.xls", "*.xlsb", "*.xlt", "*.ods", "*.ots", "*.fods", "*.et", "*.dbf",
+            "*.dif", "*.slk", "*.sxc", "*.ppt", "*.pot", "*.pps", "*.odp", "*.otp",
+            "*.fodp", "*.dps", "*.sxi"}) {
+        std::string pattern;
+        for (const char *p = pat; *p; ++p) {
+            if (g_ascii_islower(*p)) {
+                pattern += '[';
+                pattern += *p;
+                pattern += g_ascii_toupper(*p);
+                pattern += ']';
+            } else pattern += *p;
+        }
+        gtk_file_filter_add_pattern(filter, pattern.c_str());
     }
     gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), filter);
     std::string chosen;
@@ -130,11 +114,22 @@ std::string choose_save_file(GtkWindow* parent, const std::string& suggested_nam
         "保存文档", parent, GTK_FILE_CHOOSER_ACTION_SAVE,
         "取消", GTK_RESPONSE_CANCEL, "保存", GTK_RESPONSE_ACCEPT, nullptr);
     gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dlg), TRUE);
+    const std::string ext = std::filesystem::path(suggested_name).extension().string();
     gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), suggested_name.c_str());
     std::string chosen;
-    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+    while (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
         char* fname = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
-        if (fname) { chosen = fname; g_free(fname); }
+        if (!fname) break;
+        std::string filename = fname;
+        g_free(fname);
+        if (g_ascii_strcasecmp(std::filesystem::path(filename).extension().c_str(), ext.c_str()) == 0) {
+            chosen = filename;
+            break;
+        }
+        auto* warning = gtk_message_dialog_new(GTK_WINDOW(dlg), GTK_DIALOG_MODAL,
+            GTK_MESSAGE_WARNING, GTK_BUTTONS_OK, "请选择扩展名为 %s 的文件。", ext.c_str());
+        gtk_dialog_run(GTK_DIALOG(warning));
+        gtk_widget_destroy(warning);
     }
     gtk_widget_destroy(dlg);
     return chosen;
@@ -149,8 +144,16 @@ void on_script_message(WebKitUserContentManager*, WebKitJavascriptResult* res, g
     std::string msg = raw;
     g_free(raw);
 
-    std::string action = extract_json_str(msg, "action");
-    std::string req_id = extract_json_str(msg, "reqId");
+    auto data = oaiof::Json::parse(msg);
+    if (!data) return;
+    const auto action = data->get_string("action");
+    const auto req_id = data->get_string("reqId");
+
+    if (action == "closeWindow") {
+        st->ready = false;
+        gtk_window_close(GTK_WINDOW(st->window));
+        return;
+    }
 
     if (action == "ready") {
         st->ready = true;
@@ -169,23 +172,27 @@ void on_script_message(WebKitUserContentManager*, WebKitJavascriptResult* res, g
     }
 
     if (action == "saveFile") {
-        std::string path = extract_json_str(msg, "path");
-        std::string title = extract_json_str(msg, "title");
-        std::string html = extract_json_str(msg, "html");
-        std::string forced_ext = extract_json_str(msg, "forcedExt");
-        bool is_save_as = extract_json_bool(msg, "isSaveAs");
-        if (path.empty() || is_save_as) {
-            std::string sug = title.empty() ? "document" : title;
-            if (!forced_ext.empty()) {
-                sug = std::filesystem::path(sug).stem().string() + forced_ext;
-            } else if (sug.find('.') == std::string::npos) {
-                sug += ".docx";
-            }
+        const auto source = data->get_string("path");
+        const auto title = data->get_string("title", "document");
+        const auto html = data->get_string("html");
+        const auto forced_ext = data->get_string("forcedExt");
+        std::string path = source;
+        if (source.empty() || data->get_bool("isSaveAs")) {
+            std::string sug = std::filesystem::path(title).stem().string();
+            sug += forced_ext.empty() ? ".docx" : forced_ext;
             path = choose_save_file(GTK_WINDOW(st->window), sug);
-            if (path.empty()) return;
+            if (path.empty()) {
+                run_js(st, "window.oaiofHost.onSaveCancelled(" + oaiof::Json(req_id).dump() + ");");
+                return;
+            }
+        }
+        std::error_code ec;
+        if (data->get_bool("exportCopy") && !source.empty() && std::filesystem::equivalent(source, path, ec)) {
+            run_js(st, "window.oaiofHost.onFileSaved(" + oaiof::Json(req_id).dump() + ",'','',false,'请选择其他文件导出副本');");
+            return;
         }
         char* err = nullptr;
-        int rc = oaiof_save_html_to_file(html.c_str(), path.c_str(), &err);
+        int rc = oaiof_save_edited_html(html.c_str(), source.c_str(), path.c_str(), &err);
         std::string new_title = std::filesystem::path(path).filename().string();
         std::string js = "window.oaiofHost.onFileSaved(\"" + json_escape(req_id) + "\", \"" +
                          json_escape(path) + "\", \"" + json_escape(new_title) + "\", " +
@@ -196,13 +203,14 @@ void on_script_message(WebKitUserContentManager*, WebKitJavascriptResult* res, g
     }
 
     if (action == "exportPdf") {
-        std::string title = extract_json_str(msg, "title");
-        std::string html = extract_json_str(msg, "html");
+        const auto source = data->get_string("path");
+        const auto title = data->get_string("title");
+        const auto html = data->get_string("html");
         std::string sug = std::filesystem::path(title.empty() ? "document" : title).stem().string() + ".pdf";
         std::string dst = choose_save_file(GTK_WINDOW(st->window), sug);
         if (dst.empty()) return;
         char* err = nullptr;
-        int rc = oaiof_save_html_to_file(html.c_str(), dst.c_str(), &err);
+        int rc = oaiof_save_edited_html(html.c_str(), source.c_str(), dst.c_str(), &err);
         std::string js = "window.oaiofHost.onExportDone(\"" + json_escape(req_id) + "\", " +
                          (rc == 0 ? "true" : "false") + ", \"" +
                          json_escape(rc == 0 ? dst : (err ? err : "导出失败")) + "\");";
@@ -212,7 +220,7 @@ void on_script_message(WebKitUserContentManager*, WebKitJavascriptResult* res, g
     }
 
     if (action == "convertDialog") {
-        std::string target_ext = extract_json_str(msg, "targetExt");
+        std::string target_ext = data->get_string("targetExt");
         if (target_ext.empty()) target_ext = ".pdf";
         std::string src = choose_open_file(GTK_WINDOW(st->window));
         if (src.empty()) return;
@@ -227,6 +235,13 @@ void on_script_message(WebKitUserContentManager*, WebKitJavascriptResult* res, g
         oaiof_free_string(err);
         run_js(st, js);
     }
+}
+
+gboolean on_window_close(GtkWidget*, GdkEvent*, gpointer user_data) {
+    auto* st = static_cast<LinuxAppState*>(user_data);
+    if (!st->ready) return FALSE;
+    run_js(st, "window.oaiofHost.requestClose();");
+    return TRUE;
 }
 
 } // namespace
@@ -277,6 +292,7 @@ int main(int argc, char** argv) {
             }
         }
     }
+    g_signal_connect(st.window, "delete-event", G_CALLBACK(on_window_close), &st);
     g_signal_connect(st.window, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
 
     WebKitUserContentManager* ucm = webkit_user_content_manager_new();

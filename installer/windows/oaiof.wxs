@@ -1,12 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <?ifndef Version ?>
-  <?define Version = "0.2.0" ?>
+  <?define Version = "0.3.3" ?>
 <?endif?>
 <?ifndef RootDir ?>
   <?define RootDir = "." ?>
 <?endif?>
 <?ifndef BinDir ?>
   <?define BinDir = "$(var.RootDir)\build\Release" ?>
+<?endif?>
+<?ifndef NoticesDir ?>
+  <?define NoticesDir = "$(var.RootDir)\build\pdfium-notices" ?>
 <?endif?>
 
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
@@ -24,7 +27,11 @@
     <Property Id="ARPPRODUCTICON" Value="OaiofIcon.ico" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="oaiof" />
+      <Directory Id="INSTALLFOLDER" Name="oaiof">
+        <Directory Id="PdfiumNotices" Name="pdfium-notices">
+          <Directory Id="PdfiumLicenses" Name="licenses" />
+        </Directory>
+      </Directory>
     </StandardDirectory>
 
     <StandardDirectory Id="ProgramMenuFolder" />
@@ -50,12 +57,55 @@
         </File>
       </Component>
 
+      <!-- Advertise supported formats. Windows owns each user's default choice. -->
+      <Component Id="OaiofFileAssociations">
+        <RegistryValue Root="HKLM" Key="Software\RegisteredApplications" Name="oaiof"
+                       Type="string" Value="Software\oaiof\Capabilities" KeyPath="yes" />
+        <RegistryKey Root="HKLM" Key="Software\oaiof\Capabilities">
+          <RegistryValue Name="ApplicationName" Type="string" Value="oaiof" />
+          <RegistryValue Name="ApplicationIcon" Type="string" Value="&quot;[#OaiofExe]&quot;,0" />
+          <RegistryValue Name="ApplicationDescription" Type="string"
+                         Value="Open Word documents, Excel workbooks, PowerPoint presentations and PDF files." />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\Applications\oaiof.exe">
+          <RegistryValue Name="FriendlyAppName" Type="string" Value="oaiof" />
+          <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#OaiofExe]&quot; &quot;%1&quot;" />
+        </RegistryKey>
+        <?foreach ext in docx;xlsx;pptx;pdf ?>
+          <RegistryValue Root="HKLM" Key="Software\oaiof\Capabilities\FileAssociations"
+                         Name=".$(var.ext)" Type="string" Value="oaiof.$(var.ext)" />
+          <RegistryValue Root="HKLM" Key="Software\Classes\Applications\oaiof.exe\SupportedTypes"
+                         Name=".$(var.ext)" Type="string" Value="" />
+          <RegistryValue Root="HKLM" Key="Software\Classes\.$(var.ext)\OpenWithProgids"
+                         Name="oaiof.$(var.ext)" Type="string" Value="" />
+          <RegistryKey Root="HKLM" Key="Software\Classes\oaiof.$(var.ext)">
+            <RegistryValue Type="string" Value="oaiof .$(var.ext) document" />
+            <RegistryValue Key="Application" Name="ApplicationName" Type="string" Value="oaiof" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#OaiofExe]&quot;,0" />
+            <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#OaiofExe]&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        <?endforeach?>
+      </Component>
+
       <Component Id="OaiofMcpExeComponent">
         <File Id="OaiofMcpExe" Source="$(var.BinDir)\oaiof-mcp.exe" KeyPath="yes" />
       </Component>
 
+      <Component Id="PdfiumRuntime">
+        <File Id="PdfiumDll" Source="$(var.BinDir)\pdfium.dll" KeyPath="yes" />
+      </Component>
+
+      <Component Id="PdfiumLicense" Directory="PdfiumNotices">
+        <File Id="PdfiumLicenseFile" Source="$(var.NoticesDir)\LICENSE" KeyPath="yes" />
+      </Component>
+
+      <Files Directory="PdfiumLicenses" Include="$(var.NoticesDir)\licenses\*" />
+
       <Component Id="LicenseComponent">
         <File Id="LicenseFile" Source="$(var.RootDir)\LICENSE" KeyPath="yes" />
+      </Component>
+      <Component Id="FontLicenseComponent">
+        <File Id="FontLicenseFile" Source="$(var.RootDir)\assets\fonts\OFL.txt" KeyPath="yes" />
       </Component>
 
       <Component Id="ReadmeComponent">

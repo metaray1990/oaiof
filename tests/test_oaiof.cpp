@@ -1,4 +1,6 @@
 #include <cassert>
+#include <cstdlib>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -284,7 +286,7 @@ bool test_chain_conversions(const fs::path& dir) {
     return true;
 }
 
-bool test_pdf_export_and_reject_pdf_open(const fs::path& dir) {
+bool test_pdf_export_and_import(const fs::path& dir) {
     fs::path md_path = dir / "report.md";
     fs::path pdf_path = dir / "report.pdf";
     std::string md_u8 = oaiof::wide_to_utf8(L"# Open AI Office\n\n这是跨平台 C++20 版 **oaiof** 导出的 PDF 文档。\n");
@@ -303,7 +305,13 @@ bool test_pdf_export_and_reject_pdf_open(const fs::path& dir) {
     CHECK(hdr == "%PDF-");
 
     oaiof::DocumentModel dummy;
+#ifdef OAIOF_HAS_PDFIUM
+    CHECK(oaiof::load_file_to_model_utf8(path_to_utf8(pdf_path), dummy, &err));
+    CHECK(dummy.plain_text().find(L"这是跨平台") != std::wstring::npos);
+#else
     CHECK(!oaiof::load_file_to_model_utf8(path_to_utf8(pdf_path), dummy, &err));
+    CHECK(err.find("PDFium") != std::string::npos);
+#endif
     return true;
 }
 
@@ -432,18 +440,25 @@ bool test_mcp_protocol_and_tools(const fs::path& dir) {
         CHECK(out.get_int("deleted_block_index", -1) == 1);
     }
 
-#ifdef _WIN32
-    const fs::path real_doc = L"E:\\Users\\rogers\\Documents\\双卡AI算力主板_产品规格书_V1.1.docx";
-    if (fs::exists(real_doc)) {
+    {
+        oaiof::DocumentModel images;
+        oaiof::Paragraph p;
+        oaiof::TextRun r;
+        r.is_image = true;
+        r.image.data = kTinyPng;
+        r.image.width_twips = r.image.height_twips = 300;
+        p.runs = {r,r};
+        images.blocks.push_back(oaiof::DocBlock::make_paragraph(std::move(p)));
+        std::string image_path = path_to_utf8(dir / "pictures.docx"), err;
+        CHECK(oaiof::save_model_to_file_utf8(images, image_path, nullptr, &err));
         oaiof::Json a = oaiof::Json::object();
-        a["path"] = path_to_utf8(real_doc);
+        a["path"] = image_path;
         a["output_dir"] = path_to_utf8(dir / "extracted_imgs");
         auto out = call_mcp_tool_fn(19, "doc_extract_images", a);
         CHECK(out.get_int("extracted_count", 0) == 2);
-        CHECK(fs::exists(dir / "extracted_imgs" / "image_1.png"));
-        CHECK(fs::exists(dir / "extracted_imgs" / "image_2.png"));
+        CHECK(read_raw(dir / "extracted_imgs" / "image_1.png") == kTinyPng);
+        CHECK(read_raw(dir / "extracted_imgs" / "image_2.png") == kTinyPng);
     }
-#endif
 
     return true;
 }
@@ -486,6 +501,36 @@ bool test_hidden_gui_editing_and_saving(const fs::path& dir) {
     CHECK(t2 == 1);
     CHECK(win.tab_count() == 2);
     CHECK(win.open_path(saved_docx.wstring()));
+    CHECK(win.current_tab_index() == 0);
+
+    // A second save must preserve the original package and back up the
+    // previous version. EM_REPLACESEL delivers a real RichEdit change event.
+    auto initial_docx = read_raw(saved_docx);
+    SendMessageW(ed, EM_SETSEL, 0, 4);
+    SendMessageW(ed, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"Edited"));
+    CHECK(win.current_tab()->modified);
+    CHECK(win.save_current());
+    CHECK(!win.current_tab()->modified);
+    CHECK(read_raw(saved_docx.wstring() + L".oaiof.bak") == initial_docx);
+    CHECK(oaiof::load_file_to_model(saved_docx.wstring(), check_model, &err));
+    CHECK(check_model.plain_text().find(L"Edited AI Office") != std::wstring::npos);
+
+    const fs::path rtf_path = dir / L"gui_saved.rtf";
+    CHECK(win.save_tab_to(0, rtf_path.wstring()));
+    const auto first_rtf = read_raw(rtf_path);
+    CHECK(!first_rtf.empty());
+    SendMessageW(ed, EM_SETSEL, 0, 6);
+    SendMessageW(ed, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"Atomic"));
+    CHECK(win.save_current());
+    CHECK(read_raw(rtf_path.wstring() + L".oaiof.bak") == first_rtf);
+    CHECK(read_raw(rtf_path) != first_rtf && !win.current_tab()->modified);
+
+    for (const auto* ext : {L".xlsx", L".pptx", L".pdf", L".odt", L".docm"}) {
+        const auto path = (dir / (std::wstring(L"preview") + ext)).wstring();
+        oaiof::ActiveDocumentInfo imported{ed, L"preview", path, nullptr, true};
+        CHECK(!oaiof::save_classic_document(imported, path, err));
+        CHECK(!fs::exists(path));
+    }
 
     win.close_tab(1, false);
     win.close_tab(0, false);
@@ -493,11 +538,8 @@ bool test_hidden_gui_editing_and_saving(const fs::path& dir) {
 }
 
 bool test_real_spec_docx_parsing_and_layout(const fs::path& dir) {
-    const std::wstring real_doc = L"E:\\Users\\rogers\\Documents\\双卡AI算力主板_产品规格书_V1.1.docx";
-    if (!fs::exists(real_doc)) {
-        std::cout << "  (skipped real_spec_docx: file not found)\n";
-        return true;
-    }
+    const std::wstring real_doc = _wgetenv(L"OAIOF_SPEC_DOCX");
+    CHECK(fs::exists(real_doc));
 
     oaiof::DocumentModel model;
     std::string err;
@@ -561,10 +603,10 @@ int main() {
     oaiof::ensure_richedit_loaded();
 #endif
 
-    fs::path temp_dir = fs::temp_directory_path() / "oaiof_cpp_tests";
+    fs::path temp_dir = fs::temp_directory_path() /
+        ("oaiof-tests-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code ec;
-    fs::remove_all(temp_dir, ec);
-    fs::create_directories(temp_dir, ec);
+    if (!fs::create_directory(temp_dir, ec)) return 2;
 
     struct Case {
         const char* name;
@@ -578,7 +620,7 @@ int main() {
         {"test_docx_style_roundtrip", test_docx_style_roundtrip},
         {"test_c_api_and_html_image_table_roundtrip", test_c_api_and_html_image_table_roundtrip},
         {"test_chain_conversions", test_chain_conversions},
-        {"test_pdf_export_and_reject_pdf_open", test_pdf_export_and_reject_pdf_open},
+        {"test_pdf_export_and_import", test_pdf_export_and_import},
         {"test_mcp_protocol_and_tools", test_mcp_protocol_and_tools},
 #ifdef _WIN32
         {"test_hidden_gui_editing_and_saving", test_hidden_gui_editing_and_saving},
@@ -589,6 +631,13 @@ int main() {
     int passed = 0;
     int total = static_cast<int>(std::size(cases));
     for (const auto& c : cases) {
+#ifdef _WIN32
+        if (c.fn == test_real_spec_docx_parsing_and_layout && !_wgetenv(L"OAIOF_SPEC_DOCX")) {
+            std::cout << "[SKIP] optional real_spec_docx (OAIOF_SPEC_DOCX unset)\n";
+            --total;
+            continue;
+        }
+#endif
         bool ok = c.fn(temp_dir);
         std::cout << (ok ? "[PASS] " : "[FAIL] ") << c.name << "\n";
         if (ok) ++passed;

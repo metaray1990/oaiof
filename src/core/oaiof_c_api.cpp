@@ -31,32 +31,31 @@ int oaiof_load_file_to_html(const char* path_utf8, char** out_html, char** out_e
         return -1;
     }
 
-    oaiof::DocumentModel model;
+    std::string html;
     std::string err;
-    if (!oaiof::load_file_to_model_utf8(path_utf8, model, &err)) {
+    if (!oaiof::load_editable_html(path_utf8, html, &err)) {
         if (out_err) *out_err = alloc_c_str(err);
         return -2;
     }
 
-    *out_html = alloc_c_str(oaiof::model_to_html_body(model));
-    return 0;
+    *out_html = alloc_c_str(html);
+    return *out_html ? 0 : -3;
 }
 
 int oaiof_save_html_to_file(const char* html_utf8, const char* dst_path_utf8, char** out_err) {
+    return oaiof_save_edited_html(html_utf8, nullptr, dst_path_utf8, out_err);
+}
+
+int oaiof_save_edited_html(const char* html_utf8, const char* source_path_utf8,
+                           const char* dst_path_utf8, char** out_err) {
     if (out_err) *out_err = nullptr;
     if (!html_utf8 || !dst_path_utf8) {
         if (out_err) *out_err = alloc_c_str("Invalid arguments");
         return -1;
     }
 
-    oaiof::DocumentModel model;
-    if (!oaiof::parse_html_string_to_model(html_utf8, model)) {
-        if (out_err) *out_err = alloc_c_str("Failed to parse HTML content");
-        return -2;
-    }
-
     std::string err;
-    if (!oaiof::save_model_to_file_utf8(model, dst_path_utf8, nullptr, &err)) {
+    if (!oaiof::save_edited_html(html_utf8, source_path_utf8 ? source_path_utf8 : "", dst_path_utf8, &err)) {
         if (out_err) *out_err = alloc_c_str(err);
         return -3;
     }

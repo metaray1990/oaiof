@@ -6,7 +6,7 @@
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-v") == 0) {
-            std::cout << "oaiof-mcp 0.2.0 (Native C++20 MCP Server)\n";
+            std::cout << "oaiof-mcp 0.3.3 (Native C++20 MCP Server)\n";
             return 0;
         }
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {

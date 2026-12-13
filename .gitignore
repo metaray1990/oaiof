@@ -4,8 +4,10 @@ build_linux/
 dist/
 out/
 cmake-build-*/
+node_modules/
 platforms/android/.gradle/
 platforms/android/app/build/
+platforms/android/app/.cxx/
 platforms/android/.cxx/
 platforms/android/local.properties
 platforms/ios/*.xcodeproj/

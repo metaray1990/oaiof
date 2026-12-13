@@ -10,14 +10,20 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <vector>
 
 #include "io/zip_io.hpp"
+#include "io/media.hpp"
 
 namespace oaiof {
 
 namespace fs = std::filesystem;
+
+struct DocxSource {
+    ZipReader archive;
+};
 
 namespace {
 
@@ -288,6 +294,8 @@ std::string get_xml_attr_raw(const std::string& attrs, const std::string& key) {
 // Lightweight XML Tree Parser for OOXML (.docx)
 // ---------------------------------------------------------------------------
 struct XmlNode {
+    // Byte ranges allow lossless edits of individual nodes in the original XML.
+    size_t begin = 0, open_end = 0, close_begin = 0, end = 0;
     std::string local_name;
     std::vector<std::pair<std::string, std::string>> attrs;
     std::string text;
@@ -392,8 +400,14 @@ bool parse_xml_tree(const std::string& xml, XmlNode& root_out) {
             continue;
         }
 
-        size_t gt = xml.find('>', lt + 1);
-        if (gt == std::string::npos) break;
+        size_t gt = lt + 1;
+        char quote = 0;
+        for (; gt < xml.size(); ++gt) {
+            if (quote) { if (xml[gt] == quote) quote = 0; }
+            else if (xml[gt] == '\'' || xml[gt] == '"') quote = xml[gt];
+            else if (xml[gt] == '>') break;
+        }
+        if (gt == xml.size()) return false;
 
         std::string raw_tag = xml.substr(lt + 1, gt - lt - 1);
         pos = gt + 1;
@@ -412,6 +426,8 @@ bool parse_xml_tree(const std::string& xml, XmlNode& root_out) {
 
         if (!is_closing) {
             XmlNode node;
+            node.begin = lt;
+            node.open_end = node.end = node.close_begin = gt + 1;
             node.local_name = std::move(local);
             if (sp < raw_tag.size()) {
                 parse_xml_attributes(raw_tag.substr(sp), node.attrs);
@@ -421,16 +437,14 @@ bool parse_xml_tree(const std::string& xml, XmlNode& root_out) {
                 stack.push_back(&stack.back()->children.back());
             }
         } else {
-            for (int i = static_cast<int>(stack.size()) - 1; i >= 1; --i) {
-                if (stack[static_cast<size_t>(i)]->local_name == local) {
-                    stack.resize(static_cast<size_t>(i));
-                    break;
-                }
-            }
+            if (stack.size() < 2 || stack.back()->local_name != local) return false;
+            stack.back()->close_begin = lt;
+            stack.back()->end = gt + 1;
+            stack.pop_back();
         }
     }
 
-    if (dummy_root.children.empty()) return false;
+    if (stack.size() != 1 || dummy_root.children.size() != 1) return false;
     root_out = std::move(dummy_root.children.front());
     return true;
 }
@@ -607,6 +621,12 @@ void parse_rPr_into_delta(const XmlNode& rPr, const ThemeFonts& theme, StyleDelt
                 d.has_color = true;
                 d.color = c;
             }
+        } else if (ch.local_name == "shd") {
+            Color fill;
+            if (parse_color_css_or_hex(ch.attr("fill"), fill)) {
+                d.has_bg = true;
+                d.bg_color = fill;
+            }
         } else if (ch.local_name == "highlight") {
             std::string v = ch.attr("val");
             if (!v.empty() && to_lower_ascii(v) != "none") {
@@ -748,7 +768,8 @@ std::map<std::string, std::string> parse_document_rels(const ZipReader& zr) {
         if (ch.local_name != "Relationship") continue;
         std::string id = ch.attr("Id");
         std::string target = ch.attr("Target");
-        if (id.empty() || target.empty()) continue;
+        if (id.empty() || target.empty() || to_lower_ascii(ch.attr("TargetMode")) == "external" ||
+            target.find(':') != std::string::npos) continue;
         while (!target.empty() && target[0] == '/') target.erase(target.begin());
         if (target.rfind("word/", 0) != 0 && target.rfind("../", 0) != 0) {
             target = "word/" + target;
@@ -758,11 +779,38 @@ std::map<std::string, std::string> parse_document_rels(const ZipReader& zr) {
     return rels;
 }
 
+using Numbering = std::map<int, std::map<int, int>>;
+
+Numbering parse_numbering(const ZipReader& archive) {
+    Numbering numbering;
+    std::string xml;
+    XmlNode root;
+    if (!archive.read_entry("word/numbering.xml", xml) || !parse_xml_tree(xml, root)) return {};
+    Numbering abstracts;
+    for (const auto& def : root.children) {
+        if (def.local_name != "abstractNum") continue;
+        for (const auto& level : def.children) {
+            if (level.local_name != "lvl") continue;
+            auto fmt = level.child("numFmt");
+            if (!fmt) continue;
+            abstracts[parse_int_safe(def.attr("abstractNumId"))][parse_int_safe(level.attr("ilvl"))] =
+                fmt->attr("val") == "bullet" ? 1 : (fmt->attr("val") == "none" ? 0 : 2);
+        }
+    }
+    for (const auto& def : root.children) {
+        if (auto ref = def.child("abstractNumId"); def.local_name == "num" && ref) {
+            numbering[parse_int_safe(def.attr("numId"))] = abstracts[parse_int_safe(ref->attr("val"))];
+        }
+    }
+    return numbering;
+}
+
 struct DocxParseContext {
     const ZipReader& zr;
     const ThemeFonts& theme;
     const StyleSheet& styles;
     const std::map<std::string, std::string>& rels;
+    const Numbering& numbering;
 };
 
 BorderSpec parse_border_node(const XmlNode& bn) {
@@ -860,7 +908,8 @@ void parse_docx_run_into(const XmlNode& r_node, const StyleDelta& para_base, con
                 if (cy > 0) img_run.image.height_twips = static_cast<int>(cy / 635);
             }
             if (const XmlNode* docPr = ch.find_descendant("docPr")) {
-                std::string descr = docPr->attr("name");
+                std::string descr = docPr->attr("descr");
+                if (descr.empty()) descr = docPr->attr("name");
                 if (!descr.empty()) img_run.image.alt_text = utf8_to_wide(descr);
             }
             para.runs.push_back(std::move(img_run));
@@ -897,7 +946,17 @@ Paragraph parse_docx_paragraph(const XmlNode& p_node, const DocxParseContext& ct
     if (base.has_page_break) para.page_break_before = base.page_break_before;
 
     if (pPr) {
-        if (pPr->child("numPr")) para.list_type = 1;
+        if (auto num = pPr->child("numPr")) {
+            const auto* id = num->child("numId");
+            const auto* level = num->child("ilvl");
+            int n = id ? parse_int_safe(id->attr("val")) : 0;
+            int l = level ? parse_int_safe(level->attr("val")) : 0;
+            if (n) para.list_type = 1;
+            if (auto it = ctx.numbering.find(n); it != ctx.numbering.end()) {
+                if (auto fmt = it->second.find(l); fmt != it->second.end()) para.list_type = fmt->second;
+            }
+        } else if (style_id == "ListNumber") para.list_type = 2;
+        else if (style_id == "ListBullet") para.list_type = 1;
         if (const XmlNode* shd = pPr->child("shd")) {
             Color c{};
             std::string fill = shd->attr("fill");
@@ -1037,14 +1096,10 @@ Table parse_docx_table(const XmlNode& tbl_node, const DocxParseContext& ctx) {
     return tbl;
 }
 
-bool load_docx_model_utf8(const std::string& path_utf8, DocumentModel& out, std::string* error) {
-    ZipReader zr;
-    if (!zr.open_file_utf8(path_utf8, error)) return false;
-    std::string xml;
+bool parse_docx_model(const ZipReader& zr, std::string& xml, XmlNode& doc_root,
+                      DocumentModel& out, std::string* error) {
     if (!zr.read_entry("word/document.xml", xml, error)) return false;
-
-    XmlNode doc_root;
-    if (!parse_xml_tree(xml, doc_root)) {
+    if (!parse_xml_tree(xml, doc_root) || !doc_root.child("body")) {
         if (error) *error = "解析 word/document.xml 失败";
         return false;
     }
@@ -1052,31 +1107,127 @@ bool load_docx_model_utf8(const std::string& path_utf8, DocumentModel& out, std:
     ThemeFonts theme = parse_theme_fonts(zr);
     StyleSheet styles = parse_styles_xml(zr, theme);
     auto rels = parse_document_rels(zr);
-    DocxParseContext ctx{zr, theme, styles, rels};
-
-    out.blocks.clear();
-    const XmlNode* body = doc_root.child("body");
-    if (!body) body = &doc_root;
-
-    for (const auto& ch : body->children) {
+    auto numbering = parse_numbering(zr);
+    DocxParseContext ctx{zr, theme, styles, rels, numbering};
+    for (const auto& ch : doc_root.child("body")->children) {
         if (ch.local_name == "p") {
             out.blocks.push_back(DocBlock::make_paragraph(parse_docx_paragraph(ch, ctx)));
         } else if (ch.local_name == "tbl") {
             out.blocks.push_back(DocBlock::make_table(parse_docx_table(ch, ctx)));
+        } else {
+            continue;
         }
+        out.blocks.back().source_block = out.blocks.size();
     }
-
-    if (out.blocks.empty()) out.blocks.push_back(DocBlock::make_paragraph());
     return true;
 }
+
+bool load_docx_model_utf8(const std::string& path_utf8, DocumentModel& out, std::string* error) {
+    auto source = std::make_shared<DocxSource>();
+    if (!source->archive.open_file_utf8(path_utf8, error)) return false;
+    std::string xml;
+    XmlNode doc_root;
+    if (!parse_docx_model(source->archive, xml, doc_root, out, error)) return false;
+    // Only display referenced package parts. Word OLE objects are separate
+    // from w:drawing images and must never be activated just to preview them.
+    auto rels = parse_document_rels(source->archive);
+    std::set<std::string> shown;
+    size_t remaining = media_preview_budget;
+    auto collect = [&](auto&& self, const XmlNode& node) -> void {
+        if (shown.size() >= 256) return;
+        std::string id;
+        if (node.local_name == "object" && node.find_descendant("OLEObject"))
+            id = node.find_descendant("OLEObject")->attr("id");
+        else if (node.local_name == "OLEObject") id = node.attr("id");
+        else if (node.local_name == "videoFile") id = node.attr("link");
+        else if (node.local_name == "media") id = node.attr("embed");
+        if (!id.empty()) {
+            auto it = rels.find(id);
+            if (it != rels.end() && shown.insert(it->second).second) {
+                auto& item = out.media.emplace_back();
+                read_package_media(source->archive, it->second, item, remaining);
+                if (const auto* image = node.find_descendant("imagedata")) {
+                    auto ref = rels.find(image->attr("id"));
+                    if (ref != rels.end()) {
+                        auto poster = std::make_shared<EmbeddedMedia>();
+                        if (read_package_media(source->archive, ref->second, *poster, remaining) &&
+                            poster->mime.starts_with("image/")) item.poster = std::move(poster);
+                    }
+                }
+            }
+        }
+        for (const auto& child : node.children) self(self, child);
+    };
+    collect(collect, *doc_root.child("body"));
+    if (out.blocks.empty()) out.blocks.push_back(DocBlock::make_paragraph());
+    out.docx_source = std::move(source);
+    return true;
+}
+
+std::string word_text(const std::wstring& text) {
+    std::string xml;
+    size_t first = 0;
+    for (size_t i = 0; i <= text.size(); ++i) {
+        if (i != text.size() && text[i] != L'\t' && text[i] != L'\n' && text[i] != L'\r') continue;
+        if (i > first) xml += "<w:t xml:space=\"preserve\">" + xml_escape(wide_to_utf8(text.substr(first, i - first))) + "</w:t>";
+        if (i != text.size() && text[i] != L'\r') xml += text[i] == L'\t' ? "<w:tab/>" : "<w:br/>";
+        first = i + 1;
+    }
+    return xml;
+}
+
+// The writer assigns package-local IDs. Existing relationships and numbering definitions
+// remain untouched. New media and list definitions use fresh identifiers.
+struct WordParts {
+    ZipWriter zip;
+    std::string rels;
+    std::string types;
+    std::string numbers;
+    std::string extra_rels;
+    std::string extra_types;
+    std::string extra_abstract;
+    std::string extra_numbers;
+    int next_number = 1;
+    int next_abstract = 0;
+    int list_id[3]{};
+    unsigned next_id = 1;
+    const ZipReader* source = nullptr;
+
+    std::string new_id() {
+        std::string id;
+        do { id = "oaiof" + std::to_string(next_id++); } while (rels.find(id) != std::string::npos);
+        return id;
+    }
+    void ensure_extension(const std::string& ext, const std::string& type) {
+        auto key = "Extension=\"" + ext + "\"";
+        if (types.find(key) == std::string::npos && extra_types.find(key) == std::string::npos) {
+            extra_types += "<Default " + key + " ContentType=\"" + type + "\"/>";
+        }
+    }
+    std::string list_props(int kind) {
+        if (kind != 1 && kind != 2) return {};
+        if (!list_id[kind]) {
+            if (numbers.empty()) {
+                numbers = "<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"></w:numbering>";
+                extra_rels += "<Relationship Id=\"" + new_id() + "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/>";
+                extra_types += "<Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/>";
+            }
+            const std::string abstract = std::to_string(next_abstract++);
+            list_id[kind] = next_number++;
+            extra_abstract += "<w:abstractNum w:abstractNumId=\"" + abstract + "\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/>";
+            extra_abstract += kind == 1 ? "<w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"•\"/>"
+                                        : "<w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/>";
+            extra_abstract += "<w:pPr><w:ind w:left=\"720\" w:hanging=\"360\"/></w:pPr></w:lvl></w:abstractNum>";
+            extra_numbers += "<w:num w:numId=\"" + std::to_string(list_id[kind]) + "\"><w:abstractNumId w:val=\"" + abstract + "\"/></w:num>";
+        }
+        return "<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"" + std::to_string(list_id[kind]) + "\"/></w:numPr>";
+    }
+};
 
 void write_docx_paragraph_xml(
     std::ostringstream& doc,
     const Paragraph& p,
-    ZipWriter& zw,
-    std::vector<std::pair<std::string, std::string>>& media_rels,
-    bool& has_png,
-    bool& has_jpg) {
+    WordParts& parts) {
     doc << "<w:p>";
     bool need_pPr = (p.heading_level >= 1 && p.heading_level <= 3) || p.align != 0 ||
                     p.list_type != 0 || p.space_before_twips > 0 || p.space_after_twips > 0 ||
@@ -1091,6 +1242,7 @@ void write_docx_paragraph_xml(
         } else if (p.list_type == 2) {
             doc << "<w:pStyle w:val=\"ListNumber\"/>";
         }
+        doc << parts.list_props(p.list_type);
         if (p.page_break_before) doc << "<w:pageBreakBefore/>";
         if (p.space_before_twips > 0 || p.space_after_twips > 0 || p.line_spacing_twips > 0) {
             doc << "<w:spacing";
@@ -1122,20 +1274,24 @@ void write_docx_paragraph_xml(
             continue;
         }
         if (r.is_image && !r.image.data.empty()) {
-            size_t img_num = media_rels.size() + 1;
             std::string ext = (r.image.format == "jpeg" || r.image.format == "jpg") ? "jpg" : "png";
-            if (ext == "png") has_png = true;
-            else has_jpg = true;
-            std::string media_target = "media/image" + std::to_string(img_num) + "." + ext;
-            std::string rid = "rId" + std::to_string(img_num + 1);
-            zw.add_entry("word/" + media_target, r.image.data);
-            media_rels.emplace_back(rid, media_target);
-
+            parts.ensure_extension(ext, ext == "png" ? "image/png" : "image/jpeg");
+            std::string rid, media_target;
+            do {
+                rid = parts.new_id();
+                media_target = "media/" + rid + "." + ext;
+            } while (parts.source && parts.source->has_entry("word/" + media_target));
+            unsigned img_num = parts.next_id;
+            parts.zip.add_entry("word/" + media_target, r.image.data);
+            parts.extra_rels += "<Relationship Id=\"" + rid + "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"" + media_target + "\"/>";
             int64_t cx = static_cast<int64_t>(r.image.width_twips > 0 ? r.image.width_twips : 4320) * 635;
             int64_t cy = static_cast<int64_t>(r.image.height_twips > 0 ? r.image.height_twips : 3240) * 635;
-            doc << "<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">"
+            doc << "<w:r><w:drawing xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" "
+                   "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+                   "<wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">"
                 << "<wp:extent cx=\"" << cx << "\" cy=\"" << cy << "\"/>"
-                << "<wp:docPr id=\"" << img_num << "\" name=\"Image " << img_num << "\"/>"
+                << "<wp:docPr id=\"" << img_num << "\" name=\"Image " << img_num << "\" descr=\""
+                << xml_escape(wide_to_utf8(r.image.alt_text)) << "\"/>"
                 << "<a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">"
                 << "<a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
                 << "<pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
@@ -1155,14 +1311,352 @@ void write_docx_paragraph_xml(
         if (r.italic) doc << "<w:i/>";
         if (r.underline) doc << "<w:u w:val=\"single\"/>";
         if (r.strike) doc << "<w:strike/>";
+        if (r.has_bg) doc << "<w:shd w:val=\"clear\" w:fill=\"" << color_to_hex(r.bg_color) << "\"/>";
         if (r.has_color) doc << "<w:color w:val=\"" << color_to_hex(r.color) << "\"/>";
         int half_pt = static_cast<int>(std::lround((r.font_size_pt > 0.0f ? r.font_size_pt : 12.0f) * 2.0f));
         doc << "<w:sz w:val=\"" << half_pt << "\"/><w:szCs w:val=\"" << half_pt << "\"/>";
         doc << "</w:rPr>";
-        doc << "<w:t xml:space=\"preserve\">" << xml_escape(wide_to_utf8(r.text)) << "</w:t>";
+        doc << word_text(r.text);
         doc << "</w:r>";
     }
     doc << "</w:p>\n";
+}
+
+void write_word_block(std::ostringstream& doc, const DocBlock& blk, WordParts& parts) {
+    auto write_border_xml = [&](const char* tag, const BorderSpec& b) {
+        if (!b.present) return;
+        doc << "<" << tag << " w:val=\"single\" w:sz=\"" << std::max(1, b.size_eighth_pt)
+            << "\" w:space=\"0\" w:color=\"" << color_to_hex(b.color) << "\"/>";
+    };
+
+    if (blk.kind == DocBlock::Kind::Paragraph) {
+        write_docx_paragraph_xml(doc, blk.paragraph, parts);
+    } else {
+        const auto& tbl = blk.table;
+        doc << "<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/>";
+        if (tbl.align == 1) doc << "<w:jc w:val=\"center\"/>";
+        else if (tbl.align == 2) doc << "<w:jc w:val=\"right\"/>";
+        doc << "</w:tblPr>";
+        if (!tbl.col_widths_twips.empty()) {
+            doc << "<w:tblGrid>";
+            for (int w : tbl.col_widths_twips) doc << "<w:gridCol w:w=\"" << w << "\"/>";
+            doc << "</w:tblGrid>";
+        }
+        for (const auto& row : tbl.rows) {
+            doc << "<w:tr>";
+            if (row.is_header) doc << "<w:trPr><w:tblHeader/></w:trPr>";
+            for (const auto& cell : row.cells) {
+                doc << "<w:tc><w:tcPr>";
+                if (cell.width_twips > 0) doc << "<w:tcW w:w=\"" << cell.width_twips << "\" w:type=\"dxa\"/>";
+                if (cell.grid_span > 1) doc << "<w:gridSpan w:val=\"" << cell.grid_span << "\"/>";
+                if (cell.top.present || cell.bottom.present || cell.left.present || cell.right.present) {
+                    doc << "<w:tcBorders>";
+                    write_border_xml("w:top", cell.top);
+                    write_border_xml("w:left", cell.left);
+                    write_border_xml("w:bottom", cell.bottom);
+                    write_border_xml("w:right", cell.right);
+                    doc << "</w:tcBorders>";
+                }
+                if (cell.has_bg) {
+                    doc << "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"" << color_to_hex(cell.bg_color) << "\"/>";
+                }
+                doc << "<w:tcMar>"
+                    << "<w:top w:w=\"" << cell.pad_top_twips << "\" w:type=\"dxa\"/>"
+                    << "<w:left w:w=\"" << cell.pad_left_twips << "\" w:type=\"dxa\"/>"
+                    << "<w:bottom w:w=\"" << cell.pad_bottom_twips << "\" w:type=\"dxa\"/>"
+                    << "<w:right w:w=\"" << cell.pad_right_twips << "\" w:type=\"dxa\"/>"
+                    << "</w:tcMar>";
+                if (cell.v_align == 1) doc << "<w:vAlign w:val=\"center\"/>";
+                else if (cell.v_align == 2) doc << "<w:vAlign w:val=\"bottom\"/>";
+                doc << "</w:tcPr>";
+                if (cell.paragraphs.empty()) {
+                    doc << "<w:p/>";
+                } else {
+                    for (const auto& cp : cell.paragraphs) {
+                        write_docx_paragraph_xml(doc, cp, parts);
+                    }
+                }
+                doc << "</w:tc>";
+            }
+            doc << "</w:tr>\n";
+        }
+        doc << "</w:tbl>\n";
+    }
+}
+
+// A patch only touches the XML records the editor can represent. Keep the raw
+// document for unsupported features such as fields, bookmarks and section breaks.
+struct WordEdits {
+    const std::string& xml;
+    struct Change { size_t begin, end; std::string replacement; };
+    std::vector<Change> changes;
+
+    void replace(const XmlNode& node, std::string value) {
+        changes.push_back({node.begin, node.end, std::move(value)});
+    }
+
+    void properties(const XmlNode& parent, const std::string& name,
+                    const std::map<std::string, std::string>& values) {
+        if (values.empty()) return;
+        const XmlNode* pr = parent.child(name);
+        std::string insert;
+        for (const auto& [key, value] : values) {
+            if (const auto old = pr ? pr->child(key) : nullptr) replace(*old, value);
+            else insert += value;
+        }
+        if (insert.empty()) return;
+        if (pr && pr->open_end != pr->end) {
+            changes.push_back({pr->close_begin, pr->close_begin, insert});
+        } else {
+            std::string props = "<w:" + name + ">" + insert + "</w:" + name + ">";
+            if (pr) replace(*pr, props);
+            else changes.push_back({parent.open_end, parent.open_end, props});
+        }
+    }
+    bool apply(std::string& out) {
+        std::stable_sort(changes.begin(), changes.end(), [](const Change& a, const Change& b) {
+            return a.begin != b.begin ? a.begin < b.begin : a.end < b.end;
+        });
+        size_t pos = 0;
+        for (const auto& edit : changes) {
+            if (edit.begin < pos || edit.end > xml.size()) return false;
+            out.append(xml, pos, edit.begin - pos);
+            out += edit.replacement;
+            pos = edit.end;
+        }
+        out.append(xml, pos);
+        return true;
+    }
+
+    bool update_run(const XmlNode& node, const TextRun& old, const TextRun& run) {
+        if (old == run) return true;
+        if (old.is_image && run.is_image && old.image.data == run.image.data) return true;
+        if (old.is_image || old.is_page_break || run.is_image || run.is_page_break) return false;
+        if (old.text != run.text) {
+            bool first = true;
+            for (const auto& ch : node.children) {
+                if (ch.local_name == "t" || ch.local_name == "br" || ch.local_name == "cr" || ch.local_name == "tab") {
+                    replace(ch, first ? word_text(run.text) : "");
+                    first = false;
+                }
+            }
+            if (first) return false;
+        }
+        std::map<std::string, std::string> props;
+        auto value = [&](const std::string& key, const std::string& val) {
+            props[key] = "<w:" + key + " w:val=\"" + val + "\"/>";
+        };
+        if (old.bold != run.bold) value("b", run.bold ? "1" : "0");
+        if (old.italic != run.italic) value("i", run.italic ? "1" : "0");
+        if (old.underline != run.underline) value("u", run.underline ? "single" : "none");
+        if (old.strike != run.strike) value("strike", run.strike ? "1" : "0");
+        if (old.font_family != run.font_family) {
+            auto font = xml_escape(wide_to_utf8(run.font_family));
+            props["rFonts"] = "<w:rFonts w:ascii=\"" + font + "\" w:hAnsi=\"" + font + "\" w:eastAsia=\"" + font + "\" w:cs=\"" + font + "\"/>";
+        }
+        if (old.font_size_pt != run.font_size_pt) {
+            auto size = std::to_string(std::lround(run.font_size_pt * 2));
+            value("sz", size);
+            value("szCs", size);
+        }
+        if (old.has_color != run.has_color || (run.has_color && old.color != run.color))
+            value("color", run.has_color ? color_to_hex(run.color) : "auto");
+        if (old.has_bg != run.has_bg || (run.has_bg && old.bg_color != run.bg_color)) {
+            props["highlight"] = "";
+            props["shd"] = run.has_bg ? "<w:shd w:val=\"clear\" w:fill=\"" + color_to_hex(run.bg_color) + "\"/>" : "";
+        }
+        properties(node, "rPr", props);
+        return true;
+    }
+
+    bool paragraph(const XmlNode& node, const Paragraph& old, const Paragraph& p, WordParts& parts) {
+        if (old == p) return true;
+        std::map<std::string, std::string> props;
+        if (old.align != p.align) {
+            std::string align = p.align == 1 ? "center" : p.align == 2 ? "right" : p.align == 3 ? "both" : "left";
+            props["jc"] = "<w:jc w:val=\"" + align + "\"/>";
+        }
+        if (old.heading_level != p.heading_level || old.list_type != p.list_type) {
+            std::string style = p.heading_level ? "Heading" + std::to_string(p.heading_level) : "Normal";
+            props["pStyle"] = "<w:pStyle w:val=\"" + style + "\"/>";
+            props["numPr"] = parts.list_props(p.list_type);
+        }
+        if (node.open_end == node.end) {
+            if (p.runs.empty() && props.empty()) return true;
+            std::ostringstream fresh;
+            write_docx_paragraph_xml(fresh, p, parts);
+            const auto raw = fresh.str();
+            replace(node, xml.substr(node.begin, node.end - node.begin - 2) + ">" + raw.substr(5));
+            return true;
+        }
+        properties(node, "pPr", props);
+        if (old.runs == p.runs) return true;
+        std::vector<const XmlNode*> runs;
+        auto collect = [&](auto&& self, const XmlNode& container) -> void {
+            for (const auto& child : container.children) {
+                if (child.local_name == "r") {
+                    if (child.child("t") || child.child("drawing") || child.child("br") || child.child("tab") || child.child("cr"))
+                        runs.push_back(&child);
+                } else if (child.local_name == "hyperlink" || child.local_name == "smartTag" ||
+                           child.local_name == "sdt" || child.local_name == "sdtContent") self(self, child);
+            }
+        };
+        collect(collect, node);
+        if (runs.size() == old.runs.size() && old.runs.size() == p.runs.size()) {
+            for (size_t i = 0; i < runs.size(); ++i)
+                if (!update_run(*runs[i], old.runs[i], p.runs[i])) return false;
+            return true;
+        }
+
+        // Splits/joins in the browser can be rebuilt only for plain paragraphs.
+        // Rich or annotated structures require a precise mapping.
+        for (const auto& child : node.children) {
+            if (child.local_name == "pPr") continue;
+            if (child.local_name != "r") return false;
+            for (const auto& r : child.children) {
+                if (r.local_name != "t" && r.local_name != "tab" && r.local_name != "br" && r.local_name != "rPr") return false;
+                if (r.local_name == "rPr") {
+                    for (const auto& prop : r.children) {
+                        static const std::set<std::string> supported{"b", "i", "u", "strike", "sz", "szCs", "rFonts", "shd", "highlight", "color"};
+                        if (!supported.count(prop.local_name)) return false;
+                    }
+                }
+            }
+            replace(child, "");
+        }
+        Paragraph text;
+        text.runs = p.runs;
+        std::ostringstream fresh;
+        write_docx_paragraph_xml(fresh, text, parts);
+        auto raw = fresh.str();
+        changes.push_back({node.close_begin, node.close_begin, raw.substr(5, raw.rfind("</w:p>") - 5)});
+        return true;
+    }
+
+    bool block(const XmlNode& node, const DocBlock& old, const DocBlock& edited, WordParts& parts) {
+        if (old.kind != edited.kind) return false;
+        if (old.kind == DocBlock::Kind::Paragraph) return paragraph(node, old.paragraph, edited.paragraph, parts);
+        const auto& rows = edited.table.rows;
+        if (rows.size() != old.table.rows.size()) return false;
+        size_t i = 0;
+        for (auto& tr : node.children) {
+            if (tr.local_name != "tr") continue;
+            if (i >= rows.size() || rows[i].cells.size() != old.table.rows[i].cells.size()) return false;
+            size_t j = 0;
+            for (auto& tc : tr.children) {
+                if (tc.local_name != "tc") continue;
+                if (j >= rows[i].cells.size()) return false;
+                const auto& a = old.table.rows[i].cells[j].paragraphs;
+                const auto& b = rows[i].cells[j].paragraphs;
+                if (a.size() != b.size()) return false;
+                size_t k = 0;
+                for (auto& p : tc.children) {
+                    if (p.local_name != "p") continue;
+                    if (k >= a.size() || !paragraph(p, a[k], b[k], parts)) return false;
+                    ++k;
+                }
+                ++j;
+            }
+            ++i;
+        }
+        return true;
+    }
+};
+
+bool edit_existing_word(const DocumentModel& model, WordParts& parts, std::string& document, std::string* error) {
+    const ZipReader& archive = model.docx_source->archive;
+    parts.source = &archive;
+    std::string xml;
+    XmlNode root;
+    DocumentModel original;
+    if (!parse_docx_model(archive, xml, root, original, error)) return false;
+    // New WordprocessingML elements use the w prefix. With a different
+    // vocabulary, reject the edit instead of emitting unbound XML names.
+    if (root.attr("xmlns:w") != "http://schemas.openxmlformats.org/wordprocessingml/2006/main") return false;
+    auto collect_image_ids = [&](auto&& self, const XmlNode& node) -> void {
+        if (node.local_name == "docPr") {
+            unsigned id = static_cast<unsigned>(std::max(0, parse_int_safe(node.attr("id"))));
+            parts.next_id = std::max(parts.next_id, id + 1);
+        }
+        for (const auto& child : node.children) self(self, child);
+    };
+    collect_image_ids(collect_image_ids, root);
+    if (!archive.read_entry("[Content_Types].xml", parts.types, error)) return false;
+    if (archive.has_entry("word/_rels/document.xml.rels") &&
+        !archive.read_entry("word/_rels/document.xml.rels", parts.rels, error)) return false;
+    if (archive.has_entry("word/numbering.xml")) {
+        XmlNode numbers;
+        if (!archive.read_entry("word/numbering.xml", parts.numbers, error) || !parse_xml_tree(parts.numbers, numbers)) return false;
+        for (const auto& child : numbers.children) {
+            if (child.local_name == "num" || child.local_name == "abstractNum") {
+                int id = parse_int_safe(child.attr(child.local_name + "Id"));
+                if (id > 2147483640) return false;
+                int& next = child.local_name == "num" ? parts.next_number : parts.next_abstract;
+                next = std::max(next, id + 1);
+            }
+        }
+    }
+    const auto& body = *root.child("body");
+    if (body.open_end == body.end) return false;
+    size_t last = body.child("sectPr") ? body.child("sectPr")->begin : body.close_begin;
+    std::vector<const XmlNode*> nodes;
+    for (auto& node : body.children) {
+        if (node.local_name == "p" || node.local_name == "tbl") nodes.push_back(&node);
+    }
+    WordEdits edits{xml, {}};
+    size_t previous = 0;
+    auto remove_before = [&](size_t end) {
+        while (previous < end) {
+            const auto& node = *nodes[previous++];
+            if (node.find_descendant("sectPr") || node.find_descendant("OLEObject") ||
+                node.find_descendant("videoFile") || node.find_descendant("media")) return false;
+            edits.replace(node, "");
+        }
+        return true;
+    };
+    std::ostringstream pending;
+    for (const auto& block : model.blocks) {
+        if (!block.source_block) {
+            write_word_block(pending, block, parts);
+            continue;
+        }
+        if (block.source_block <= previous || block.source_block > nodes.size() || !remove_before(block.source_block - 1)) return false;
+        const auto& node = *nodes[previous];
+        if (pending.tellp() > 0) {
+            edits.changes.push_back({node.begin, node.begin, pending.str()});
+            pending.str("");
+        }
+        if (!edits.block(node, original.blocks[previous], block, parts)) return false;
+        ++previous;
+    }
+    if (!remove_before(nodes.size())) return false;
+    if (pending.tellp() > 0) edits.changes.push_back({last, last, pending.str()});
+    if (!edits.apply(document)) return false;
+    for (const auto& name : archive.entry_names()) {
+        if (name == "word/document.xml" || name == "[Content_Types].xml" ||
+            name == "word/numbering.xml" || name == "word/_rels/document.xml.rels") continue;
+        if (name.rfind("_xmlsignatures/", 0) == 0) return false;
+        std::string bytes;
+        if (!archive.read_entry(name, bytes, error)) return false;
+        parts.zip.add_entry(name, bytes);
+    }
+    return true;
+}
+
+bool append_elements(std::string& original, const std::string& extra, bool before_nums = false) {
+    if (extra.empty()) return true;
+    XmlNode root;
+    if (!parse_xml_tree(original, root)) return false;
+    size_t offset = root.close_begin;
+    if (root.open_end == root.end) {
+        const auto end_name = original.find_first_of(" \t\r\n/>", root.begin + 1);
+        const auto qname = original.substr(root.begin + 1, end_name - root.begin - 1);
+        original.replace(root.end - 2, 2, ">" + extra + "</" + qname + ">");
+    } else {
+        if (before_nums && root.child("num")) offset = root.child("num")->begin;
+        original.insert(offset, extra);
+    }
+    return true;
 }
 
 bool save_docx_model_utf8(const DocumentModel& model, const std::string& path_utf8, std::string* error) {
@@ -1186,115 +1680,68 @@ bool save_docx_model_utf8(const DocumentModel& model, const std::string& path_ut
         "<w:style w:type=\"paragraph\" w:styleId=\"ListNumber\"><w:name w:val=\"List Number\"/><w:basedOn w:val=\"Normal\"/></w:style>"
         "</w:styles>";
 
-    ZipWriter zw;
-    std::vector<std::pair<std::string, std::string>> media_rels;
-    bool has_png = false;
-    bool has_jpg = false;
-
-    std::ostringstream doc;
-    doc << "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
-    doc << "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
-        << "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
-        << "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\">\n";
-    doc << "<w:body>\n";
-
-    auto write_border_xml = [&](const char* tag, const BorderSpec& b) {
-        if (!b.present) return;
-        doc << "<" << tag << " w:val=\"single\" w:sz=\"" << std::max(1, b.size_eighth_pt)
-            << "\" w:space=\"0\" w:color=\"" << color_to_hex(b.color) << "\"/>";
-    };
-
-    for (const auto& blk : model.blocks) {
-        if (blk.kind == DocBlock::Kind::Paragraph) {
-            write_docx_paragraph_xml(doc, blk.paragraph, zw, media_rels, has_png, has_jpg);
-        } else {
-            const auto& tbl = blk.table;
-            doc << "<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/>";
-            if (tbl.align == 1) doc << "<w:jc w:val=\"center\"/>";
-            else if (tbl.align == 2) doc << "<w:jc w:val=\"right\"/>";
-            doc << "</w:tblPr>";
-            if (!tbl.col_widths_twips.empty()) {
-                doc << "<w:tblGrid>";
-                for (int w : tbl.col_widths_twips) doc << "<w:gridCol w:w=\"" << w << "\"/>";
-                doc << "</w:tblGrid>";
-            }
-            for (const auto& row : tbl.rows) {
-                doc << "<w:tr>";
-                for (const auto& cell : row.cells) {
-                    doc << "<w:tc><w:tcPr>";
-                    if (cell.width_twips > 0) doc << "<w:tcW w:w=\"" << cell.width_twips << "\" w:type=\"dxa\"/>";
-                    if (cell.grid_span > 1) doc << "<w:gridSpan w:val=\"" << cell.grid_span << "\"/>";
-                    if (cell.top.present || cell.bottom.present || cell.left.present || cell.right.present) {
-                        doc << "<w:tcBorders>";
-                        write_border_xml("w:top", cell.top);
-                        write_border_xml("w:left", cell.left);
-                        write_border_xml("w:bottom", cell.bottom);
-                        write_border_xml("w:right", cell.right);
-                        doc << "</w:tcBorders>";
-                    }
-                    if (cell.has_bg) {
-                        doc << "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"" << color_to_hex(cell.bg_color) << "\"/>";
-                    }
-                    doc << "<w:tcMar>"
-                        << "<w:top w:w=\"" << cell.pad_top_twips << "\" w:type=\"dxa\"/>"
-                        << "<w:left w:w=\"" << cell.pad_left_twips << "\" w:type=\"dxa\"/>"
-                        << "<w:bottom w:w=\"" << cell.pad_bottom_twips << "\" w:type=\"dxa\"/>"
-                        << "<w:right w:w=\"" << cell.pad_right_twips << "\" w:type=\"dxa\"/>"
-                        << "</w:tcMar>";
-                    if (cell.v_align == 1) doc << "<w:vAlign w:val=\"center\"/>";
-                    else if (cell.v_align == 2) doc << "<w:vAlign w:val=\"bottom\"/>";
-                    doc << "</w:tcPr>";
-                    if (cell.paragraphs.empty()) {
-                        doc << "<w:p/>";
-                    } else {
-                        for (const auto& cp : cell.paragraphs) {
-                            write_docx_paragraph_xml(doc, cp, zw, media_rels, has_png, has_jpg);
-                        }
-                    }
-                    doc << "</w:tc>";
-                }
-                doc << "</w:tr>\n";
-            }
-            doc << "</w:tbl>\n";
+    WordParts parts;
+    std::string document;
+    if (model.docx_source) {
+        if (!edit_existing_word(model, parts, document, error)) {
+            if (error) *error = "无法安全保留此 DOCX 的复杂结构。请保留原件，另存为其他格式。";
+            return false;
         }
+    } else {
+        std::ostringstream doc;
+        doc << "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
+        doc << "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+            << "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+            << "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\">\n";
+        doc << "<w:body>\n";
+
+        for (const auto& block : model.blocks) write_word_block(doc, block, parts);
+
+        doc << "<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/>"
+               "<w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\"/></w:sectPr>\n";
+        doc << "</w:body></w:document>";
+
+        std::ostringstream ct;
+        ct << "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+           << "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+           << "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+           << "<Default Extension=\"xml\" ContentType=\"application/xml\"/>";
+        ct << "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+           << "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>"
+           << "</Types>";
+
+        std::ostringstream rels;
+        rels << "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+             << "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+             << "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>";
+        rels << "</Relationships>";
+        parts.rels = rels.str();
+        parts.types = ct.str();
+        parts.zip.add_entry("_rels/.rels", kRootRels);
+        parts.zip.add_entry("word/styles.xml", kStylesXml);
+        document = doc.str();
     }
-
-    doc << "<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/>"
-           "<w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\"/></w:sectPr>\n";
-    doc << "</w:body></w:document>";
-
-    std::ostringstream ct;
-    ct << "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
-       << "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
-       << "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
-       << "<Default Extension=\"xml\" ContentType=\"application/xml\"/>";
-    if (has_png) ct << "<Default Extension=\"png\" ContentType=\"image/png\"/>";
-    if (has_jpg) ct << "<Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>";
-    ct << "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
-       << "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>"
-       << "</Types>";
-
-    std::ostringstream rels;
-    rels << "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
-         << "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
-         << "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>";
-    for (const auto& mr : media_rels) {
-        rels << "<Relationship Id=\"" << mr.first << "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"" << mr.second << "\"/>";
+    if (parts.rels.empty() && !parts.extra_rels.empty()) {
+        parts.rels = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>";
     }
-    rels << "</Relationships>";
-
-    zw.add_entry("[Content_Types].xml", ct.str());
-    zw.add_entry("_rels/.rels", kRootRels);
-    zw.add_entry("word/_rels/document.xml.rels", rels.str());
-    zw.add_entry("word/styles.xml", kStylesXml);
-    zw.add_entry("word/document.xml", doc.str());
-    return zw.write_file_utf8(path_utf8, error);
+    if (!append_elements(parts.numbers, parts.extra_abstract, true) ||
+        !append_elements(parts.numbers, parts.extra_numbers) ||
+        !append_elements(parts.rels, parts.extra_rels) ||
+        !append_elements(parts.types, parts.extra_types)) {
+        if (error) *error = "无法合并 DOCX 的关系或编号定义";
+        return false;
+    }
+    if (!parts.numbers.empty()) parts.zip.add_entry("word/numbering.xml", parts.numbers);
+    if (!parts.rels.empty()) parts.zip.add_entry("word/_rels/document.xml.rels", parts.rels);
+    parts.zip.add_entry("[Content_Types].xml", parts.types);
+    parts.zip.add_entry("word/document.xml", document);
+    return parts.zip.write_file_utf8(path_utf8, error);
 }
 
 // ---------------------------------------------------------------------------
 // HTML Parser & Serializer (with Table & Base64 Image Support)
 // ---------------------------------------------------------------------------
-void parse_css_style(const std::string& style, TextRun& run, int* align_out) {
+void parse_css_style(const std::string& style, TextRun& run, int* align_out, TableCell* cell = nullptr) {
     size_t pos = 0;
     while (pos < style.size()) {
         size_t semi = style.find(';', pos);
@@ -1307,7 +1754,14 @@ void parse_css_style(const std::string& style, TextRun& run, int* align_out) {
         std::string val = trim_ascii(decl.substr(colon + 1));
         std::string val_low = to_lower_ascii(val);
 
-        if (key == "font-family") {
+        if (cell && key == "width" && (val_low.ends_with("pt") || val_low.ends_with("px"))) {
+            try {
+                double value = std::stod(val_low) * (val_low.ends_with("pt") ? 20 : 15);
+                if (value > 0 && value < 1000000) cell->width_twips = static_cast<int>(std::lround(value));
+            } catch (...) {}
+        } else if (cell && key == "vertical-align") {
+            cell->v_align = val_low == "middle" ? 1 : val_low == "bottom" ? 2 : 0;
+        } else if (key == "font-family") {
             size_t comma = val.find(',');
             std::string first = trim_ascii(comma == std::string::npos ? val : val.substr(0, comma));
             if (first.size() >= 2 && ((first.front() == '\'' && first.back() == '\'') ||
@@ -1343,12 +1797,13 @@ void parse_css_style(const std::string& style, TextRun& run, int* align_out) {
     }
 }
 
-void emit_html_paragraph(std::ostringstream& oss, const Paragraph& p, bool compact_in_table) {
+void emit_html_paragraph(std::ostringstream& oss, const Paragraph& p, bool compact_in_table, size_t source = 0) {
     std::string tag = "p";
     if (p.heading_level == 1) tag = "h1";
     else if (p.heading_level == 2) tag = "h2";
     else if (p.heading_level == 3) tag = "h3";
 
+    if (p.list_type && !compact_in_table) tag = "li";
     const char* align = "left";
     if (p.align == 1) align = "center";
     else if (p.align == 2) align = "right";
@@ -1356,14 +1811,28 @@ void emit_html_paragraph(std::ostringstream& oss, const Paragraph& p, bool compa
 
     int mt = compact_in_table ? 2 : std::max(4, p.space_before_twips / 20);
     int mb = compact_in_table ? 2 : std::max(4, p.space_after_twips / 20);
-    oss << "<" << tag << " style=\"text-align:" << align << ";margin:" << mt << "pt 0 " << mb << "pt 0;\">";
-    if (p.list_type == 1) oss << "• ";
+    oss << "<" << tag;
+    if (source) oss << " data-oaiof-block=\"" << source << "\"";
+    if (tag == "li" && p.heading_level) oss << " data-oaiof-heading=\"" << p.heading_level << "\"";
+    oss << " data-oaiof-spacing=\"" << p.space_before_twips << " " << p.space_after_twips << " "
+        << p.line_spacing_twips << " " << p.line_rule_auto << " " << p.indent_left_twips << " "
+        << p.indent_right_twips << " " << p.first_line_twips << " " << p.page_break_before << "\"";
+    if (p.list_type && compact_in_table) oss << " data-oaiof-list=\"" << p.list_type << "\"";
+    oss << " style=\"text-align:" << align << ";margin:" << mt << "pt " << p.indent_right_twips / 20.0
+        << "pt " << mb << "pt " << p.indent_left_twips / 20.0 << "pt;white-space:pre-wrap;";
+    if (p.first_line_twips) oss << "text-indent:" << p.first_line_twips / 20.0 << "pt;";
+    if (p.line_spacing_twips) {
+        if (p.line_rule_auto) oss << "line-height:" << p.line_spacing_twips / 240.0 << ";";
+        else oss << "line-height:" << p.line_spacing_twips / 20.0 << "pt;";
+    }
+    if (p.page_break_before) oss << "break-before:page;";
+    oss << "\">";
     if (p.runs.empty()) {
         oss << "<br/>";
     } else {
         for (const auto& r : p.runs) {
             if (r.is_page_break) {
-                oss << "<hr style=\"border:none;border-top:1px dashed #cbd5e1;margin:18pt 0;\"/>";
+                oss << "<br data-oaiof-page-break=\"1\" style=\"break-after:page;\"/>";
                 continue;
             }
             if (r.is_image && !r.image.data.empty()) {
@@ -1381,9 +1850,11 @@ void emit_html_paragraph(std::ostringstream& oss, const Paragraph& p, bool compa
             }
             if (r.text.empty()) continue;
             oss << "<span style=\"";
-            oss << "font-family:'" << xml_escape(wide_to_utf8(resolve_display_font(r.font_family))) << "';";
+            oss << "font-family:'" << xml_escape(wide_to_utf8(r.font_family)) << "','"
+                << xml_escape(wide_to_utf8(resolve_display_font(r.font_family))) << "';";
             oss << "font-size:" << (r.font_size_pt > 0 ? r.font_size_pt : 12.0f) << "pt;";
             if (r.bold) oss << "font-weight:bold;";
+            else if (p.heading_level) oss << "font-weight:normal;";
             if (r.italic) oss << "font-style:italic;";
             if (r.underline || r.strike) {
                 oss << "text-decoration:";
@@ -1488,8 +1959,14 @@ bool is_md_separator_row(const std::vector<std::wstring>& cells) {
 bool load_markdown_model_utf8(const std::string& path_utf8, DocumentModel& out, std::string* error) {
     std::string bytes;
     if (!read_file_bytes_utf8(path_utf8, bytes, error)) return false;
+    return parse_markdown_string_to_model(bytes, out, error);
+}
+
+} // namespace
+
+bool parse_markdown_string_to_model(const std::string& bytes, DocumentModel& out, std::string*) {
     std::wstring w = utf8_to_wide(bytes);
-    out.blocks.clear();
+    out = {};
 
     std::vector<std::wstring> lines;
     size_t start = 0;
@@ -1573,6 +2050,8 @@ bool load_markdown_model_utf8(const std::string& path_utf8, DocumentModel& out, 
     if (out.blocks.empty()) out.blocks.push_back(DocBlock::make_paragraph());
     return true;
 }
+
+namespace {
 
 bool save_markdown_model_utf8(const DocumentModel& model, const std::string& path_utf8, std::string* error) {
     std::ostringstream oss;
@@ -1666,6 +2145,7 @@ bool save_txt_model_utf8(const DocumentModel& model, const std::string& path_utf
 bool parse_rtf_portable(const std::string& rtf, DocumentModel& out) {
     out.blocks.clear();
     struct RtfState {
+        std::string destination;
         TextRun style;
         int align = 0;
         int uc_skip = 1;
@@ -1687,6 +2167,64 @@ bool parse_rtf_portable(const std::string& rtf, DocumentModel& out) {
         cur_r = stack.back().style;
     };
 
+    std::map<int, std::wstring> fonts;
+    std::vector<Color> colors;
+    std::wstring font_name;
+    int font_index = -1;
+    Color color{};
+    size_t picture_depth = 0;
+    int upper_hex = -1;
+    TextRun picture;
+    bool in_row = false;
+    TableRow row;
+    TableCell props;
+    int previous_right = 0;
+    size_t cell_index = 0;
+    int table_align = 0;
+    BorderSpec* border = nullptr;
+    auto finish_para = [&](bool allow_empty) {
+        flush_run();
+        cur_p.align = stack.back().align;
+        if (in_row) {
+            if (cell_index >= row.cells.size()) row.cells.resize(cell_index + 1);
+            auto& paragraphs = row.cells[cell_index].paragraphs;
+            if (allow_empty || !cur_p.runs.empty() || paragraphs.empty()) paragraphs.push_back(std::move(cur_p));
+        } else if (allow_empty || !cur_p.runs.empty()) {
+            out.blocks.push_back(DocBlock::make_paragraph(std::move(cur_p)));
+        }
+        cur_p = {};
+    };
+    auto finish_row = [&]() {
+        if (!in_row) return;
+        if (!cur_r.text.empty() || !cur_p.runs.empty()) finish_para(false);
+        if (!row.cells.empty()) {
+            if (out.blocks.empty() || out.blocks.back().kind != DocBlock::Kind::Table)
+                out.blocks.push_back(DocBlock::make_table(Table{}));
+            auto& table = out.blocks.back().table;
+            table.align = table_align;
+            if (table.rows.empty()) {
+                for (const auto& cell : row.cells) table.col_widths_twips.push_back(cell.width_twips);
+            }
+            table.rows.push_back(std::move(row));
+        }
+        row = {};
+        props = {};
+        cell_index = 0;
+        previous_right = 0;
+        table_align = 0;
+        in_row = false;
+        border = nullptr;
+    };
+    auto push_u16 = [&](std::wstring& s, uint16_t u) {
+        if constexpr (sizeof(wchar_t) > 2) {
+            if (!s.empty() && u >= 0xdc00 && u <= 0xdfff && s.back() >= 0xd800 && s.back() <= 0xdbff) {
+                s.back() = static_cast<wchar_t>(0x10000 + (s.back() - 0xd800) * 1024 + u - 0xdc00);
+                return;
+            }
+        }
+        s.push_back(static_cast<wchar_t>(u));
+    };
+
     const size_t n = rtf.size();
     size_t i = 0;
     int skip_chars = 0;
@@ -1705,7 +2243,13 @@ bool parse_rtf_portable(const std::string& rtf, DocumentModel& out) {
         }
         if (c == '}') {
             flush_run();
-            if (stack.size() > 1) stack.pop_back();
+            if (picture_depth == stack.size()) {
+                if (!picture.image.format.empty() && !picture.image.data.empty())
+                    cur_p.runs.push_back(std::move(picture));
+                picture_depth = 0;
+            }
+            if (stack.size() <= 1) return false;
+            stack.pop_back();
             cur_r = stack.back().style;
             ++i;
             continue;
@@ -1758,24 +2302,119 @@ bool parse_rtf_portable(const std::string& rtf, DocumentModel& out) {
             }
             if (i < n && rtf[i] == ' ') ++i;
 
-            if (cmd == "fonttbl" || cmd == "colortbl" || cmd == "stylesheet" ||
-                cmd == "info" || cmd == "pict" || cmd == "object" || cmd == "header" || cmd == "footer") {
-                stack.back().skip_group = true;
+            auto& state = stack.back();
+            if (cmd == "bin" && param > 0) {
+                if (static_cast<size_t>(param) > n - i) return false;
+                if (picture_depth && !state.skip_group)
+                    picture.image.data.insert(picture.image.data.end(), rtf.begin() + i, rtf.begin() + i + param);
+                i += param;
                 continue;
             }
-            if (stack.back().skip_group) continue;
-
-            if (cmd == "uc" && has_param) {
-                stack.back().uc_skip = std::max(0, param);
-            } else if (cmd == "u" && has_param) {
-                uint16_t u16 = static_cast<uint16_t>(static_cast<int16_t>(param));
-                cur_r.text.push_back(static_cast<wchar_t>(u16));
-                skip_chars = stack.back().uc_skip;
-            } else if (cmd == "par" || cmd == "row") {
+            if (state.skip_group) {
+                if (cmd == "pnlvlblt") cur_p.list_type = 1;
+                if (cmd == "pndec") cur_p.list_type = 2;
+                continue;
+            }
+            if (cmd == "fonttbl") state.destination = "fonts";
+            if (cmd == "colortbl") state.destination = "colors";
+            if (cmd == "pict" && !picture_depth) {
+                picture_depth = stack.size();
+                picture = {};
+                picture.is_image = true;
+                picture.image.format.clear();
+                upper_hex = -1;
+            }
+            if (picture_depth) {
+                if (cmd == "pngblip") picture.image.format = "png";
+                if (cmd == "jpegblip") picture.image.format = "jpeg";
+                if (cmd == "picwgoal") picture.image.width_twips = param;
+                if (cmd == "pichgoal") picture.image.height_twips = param;
+                continue;
+            }
+            if (state.destination == "colors") {
+                if (cmd == "red") color.r = static_cast<uint8_t>(param);
+                if (cmd == "green") color.g = static_cast<uint8_t>(param);
+                if (cmd == "blue") color.b = static_cast<uint8_t>(param);
+                continue;
+            }
+            if (state.destination == "fonts") {
+                if (cmd == "f") { font_index = param; font_name.clear(); }
+                if (cmd == "u") { push_u16(font_name, static_cast<uint16_t>(param)); skip_chars = state.uc_skip; }
+                continue;
+            }
+            if (cmd == "stylesheet" || cmd == "info" || cmd == "object" || cmd == "header" || cmd == "footer" ||
+                cmd == "listtext" || cmd == "pntext") {
+                state.skip_group = true;
+                continue;
+            }
+            auto valid_color = [&]() { return param > 0 && static_cast<size_t>(param) < colors.size(); };
+            if (cmd == "trowd") {
+                finish_row();
+                finish_para(false);
+                in_row = true;
+            } else if (cmd == "cell") {
+                finish_para(false);
+                ++cell_index;
+            } else if (cmd == "row") {
+                finish_row();
+            } else if (cmd == "cellx") {
+                props.width_twips = param - previous_right;
+                previous_right = param;
+                row.cells.push_back(std::move(props));
+                props = {};
+                border = nullptr;
+            } else if (cmd == "trqc") table_align = 1;
+            else if (cmd == "trqr") table_align = 2;
+            else if (cmd == "trhdr") row.is_header = true;
+            else if (cmd == "clvertalc") props.v_align = 1;
+            else if (cmd == "clvertalb") props.v_align = 2;
+            else if (cmd == "clbrdrt") border = &props.top;
+            else if (cmd == "clbrdrl") border = &props.left;
+            else if (cmd == "clbrdrr") border = &props.right;
+            else if (cmd == "clbrdrb") border = &props.bottom;
+            else if (cmd == "brdrs" && border) border->present = true;
+            else if (cmd == "brdrw" && border) border->size_eighth_pt = static_cast<int>(std::lround(param / 2.5));
+            else if (cmd == "brdrcf" && border && valid_color()) border->color = colors[param];
+            else if (cmd == "clpadt") props.pad_top_twips = param;
+            else if (cmd == "clpadb") props.pad_bottom_twips = param;
+            else if (cmd == "clpadl") props.pad_left_twips = param;
+            else if (cmd == "clpadr") props.pad_right_twips = param;
+            else if (cmd == "sb") cur_p.space_before_twips = param;
+            else if (cmd == "sa") cur_p.space_after_twips = param;
+            else if (cmd == "li") cur_p.indent_left_twips = param;
+            else if (cmd == "ri") cur_p.indent_right_twips = param;
+            else if (cmd == "fi") cur_p.first_line_twips = param;
+            else if (cmd == "sl") cur_p.line_spacing_twips = static_cast<int>(std::min<long long>(std::abs(static_cast<long long>(param)), 1000000));
+            else if (cmd == "slmult") cur_p.line_rule_auto = param != 0;
+            else if (cmd == "clcbpat" && valid_color()) {
+                props.has_bg = true;
+                props.bg_color = colors[param];
+            } else if (cmd == "page") {
                 flush_run();
-                cur_p.align = stack.back().align;
-                out.blocks.push_back(DocBlock::make_paragraph(std::move(cur_p)));
-                cur_p = Paragraph{};
+                TextRun run;
+                run.is_page_break = true;
+                cur_p.runs.push_back(std::move(run));
+            } else if (cmd == "plain") {
+                state.style = {};
+                sync_run_style();
+            } else if (cmd == "f" && fonts.count(param)) {
+                state.style.font_family = fonts[param];
+                sync_run_style();
+            } else if (cmd == "cf") {
+                state.style.has_color = valid_color();
+                if (state.style.has_color) state.style.color = colors[param];
+                sync_run_style();
+            } else if (cmd == "highlight") {
+                state.style.has_bg = valid_color();
+                if (state.style.has_bg) state.style.bg_color = colors[param];
+                sync_run_style();
+            } else if (cmd == "uc" && has_param) {
+                state.uc_skip = std::max(0, param);
+            } else if (cmd == "u" && has_param) {
+                push_u16(cur_r.text, static_cast<uint16_t>(param));
+                skip_chars = state.uc_skip;
+            } else if (cmd == "par") {
+                finish_para(true);
             } else if (cmd == "line") {
                 cur_r.text.push_back(L'\n');
             } else if (cmd == "tab") {
@@ -1813,8 +2452,22 @@ bool parse_rtf_portable(const std::string& rtf, DocumentModel& out) {
         }
 
         if (!stack.back().skip_group) {
-            if (skip_chars > 0) {
+            if (picture_depth) {
+                if (std::isxdigit(static_cast<unsigned char>(c))) {
+                    int nibble = c >= '0' && c <= '9' ? c - '0' : (c | 32) - 'a' + 10;
+                    if (upper_hex < 0) upper_hex = nibble;
+                    else {
+                        picture.image.data.push_back(static_cast<uint8_t>(16 * upper_hex + nibble));
+                        upper_hex = -1;
+                    }
+                }
+            } else if (skip_chars > 0) {
                 --skip_chars;
+            } else if (stack.back().destination == "colors") {
+                if (c == ';') { colors.push_back(color); color = {}; }
+            } else if (stack.back().destination == "fonts") {
+                if (c == ';') { fonts[font_index] = trim_wide(font_name); font_name.clear(); }
+                else font_name.push_back(static_cast<unsigned char>(c));
             } else {
                 cur_r.text.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
             }
@@ -1822,128 +2475,116 @@ bool parse_rtf_portable(const std::string& rtf, DocumentModel& out) {
         ++i;
     }
 
-    flush_run();
-    if (!cur_p.runs.empty() || out.blocks.empty()) {
-        cur_p.align = stack.back().align;
-        out.blocks.push_back(DocBlock::make_paragraph(std::move(cur_p)));
-    }
+    if (stack.size() != 1 || picture_depth) return false;
+    finish_row();
+    finish_para(out.blocks.empty());
     return true;
 }
 
 bool load_rtf_model_utf8(const std::string& path_utf8, DocumentModel& out, std::string* error) {
     std::string bytes;
     if (!read_file_bytes_utf8(path_utf8, bytes, error)) return false;
-    return parse_rtf_portable(bytes, out);
+    if (parse_rtf_portable(bytes, out)) return true;
+    if (error) *error = "RTF 文档结构不完整";
+    return false;
 }
 
 bool save_rtf_model_utf8(const DocumentModel& model, const std::string& path_utf8, std::string* error) {
     return write_file_bytes_utf8(path_utf8, model_to_rtf(model), error);
 }
 
-// ---------------------------------------------------------------------------
-// Cross-platform Pure C++ PDF 1.4 Generator
-// ---------------------------------------------------------------------------
-std::string pdf_escape_ascii(const std::wstring& text) {
-    std::string u8 = wide_to_utf8(text);
-    std::string out;
-    for (unsigned char c : u8) {
-        if (c == '\\' || c == '(' || c == ')') {
-            out.push_back('\\');
-            out.push_back(static_cast<char>(c));
-        } else if (c >= 0x20 && c < 0x7F) {
-            out.push_back(static_cast<char>(c));
-        } else {
-            out.push_back(' ');
-        }
-    }
-    return out;
-}
-
-bool write_fallback_pdf_utf8(const DocumentModel& model, const std::string& path_utf8, std::string* error) {
-    std::ostringstream stream;
-    stream << "BT\n/F1 12 Tf\n54 780 Td\n16 TL\n";
-    for (const auto& blk : model.blocks) {
-        if (blk.kind == DocBlock::Kind::Paragraph) {
-            std::wstring line;
-            for (const auto& r : blk.paragraph.runs) {
-                if (!r.is_image && !r.is_page_break) line += r.text;
-            }
-            stream << "(" << pdf_escape_ascii(line) << ") Tj T*\n";
-        } else {
-            for (const auto& row : blk.table.rows) {
-                std::wstring line;
-                for (size_t ci = 0; ci < row.cells.size(); ++ci) {
-                    if (ci > 0) line += L" | ";
-                    for (const auto& cp : row.cells[ci].paragraphs) {
-                        for (const auto& r : cp.runs) {
-                            if (!r.is_image && !r.is_page_break) line += r.text;
-                        }
-                    }
-                }
-                stream << "(" << pdf_escape_ascii(line) << ") Tj T*\n";
-            }
-        }
-    }
-    stream << "ET\n";
-    std::string content = stream.str();
-
-    std::vector<std::string> objs;
-    objs.push_back("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-    objs.push_back("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
-    objs.push_back("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n");
-    {
-        std::ostringstream o4;
-        o4 << "4 0 obj\n<< /Length " << content.size() << " >>\nstream\n" << content << "endstream\nendobj\n";
-        objs.push_back(o4.str());
-    }
-    objs.push_back("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
-
-    std::ostringstream pdf;
-    pdf << "%PDF-1.4\n";
-    std::vector<size_t> offsets;
-    for (const auto& obj : objs) {
-        offsets.push_back(static_cast<size_t>(pdf.tellp()));
-        pdf << obj;
-    }
-    size_t xref_offset = static_cast<size_t>(pdf.tellp());
-    pdf << "xref\n0 " << (objs.size() + 1) << "\n0000000000 65535 f \n";
-    for (size_t off : offsets) {
-        char buf[32]{};
-        std::snprintf(buf, sizeof(buf), "%010zu 00000 n \n", off);
-        pdf << buf;
-    }
-    pdf << "trailer\n<< /Size " << (objs.size() + 1) << " /Root 1 0 R >>\nstartxref\n"
-        << xref_offset << "\n%%EOF\n";
-
-    return write_file_bytes_utf8(path_utf8, pdf.str(), error);
-}
-
 } // namespace
+
+bool attach_docx_source(const std::string& path, DocumentModel& edited, std::string* error) {
+    if (lowercase_ext_utf8(path) != ".docx") return true;
+    DocumentModel original;
+    if (!load_docx_model_utf8(path, original, error)) return false;
+    auto has_mapping = std::any_of(edited.blocks.begin(), edited.blocks.end(), [](const DocBlock& b) { return b.source_block != 0; });
+    if (!has_mapping) {
+        if (edited.blocks.size() != original.blocks.size()) {
+            if (error) *error = "无法识别原文档的段落。请保留原件并导出副本。";
+            return false;
+        }
+        for (size_t i = 0; i < edited.blocks.size(); ++i) edited.blocks[i].source_block = original.blocks[i].source_block;
+    }
+    edited.docx_source = std::move(original.docx_source);
+    return true;
+}
 
 void set_platform_pdf_hook(PdfRenderHook hook) {
     g_pdf_hook = hook;
 }
 
+std::string media_to_html(const EmbeddedMedia& media, const EmbeddedMedia* poster,
+                          int width_twips, int height_twips) {
+    if (!poster) poster=media.poster.get();
+    auto image = [](const EmbeddedMedia& m) {
+        return !m.data.empty() && (m.mime=="image/png" || m.mime=="image/jpeg" ||
+                                   m.mime=="image/gif" || m.mime=="image/webp");
+    };
+    auto uri = [](const EmbeddedMedia& m) { return "data:" + m.mime + ";base64," + base64_encode(m.data); };
+    const bool video = !media.data.empty() && (media.mime=="video/mp4" || media.mime=="video/webm");
+    const auto name = xml_escape(media.name);
+    std::ostringstream out;
+    out << "<figure data-oaiof-media=\"" << (video ? "video" : image(media) ? "image" : "attachment")
+        << "\" contenteditable=\"false\"";
+    if (!video && !image(media)) out << " data-oaiof-name=\"" << name << "\"";
+    out << ">";
+    if (image(media) || video) {
+        if (video) {
+            out << "<video controls playsinline preload=\"metadata\" title=\"" << name << "\"";
+            if (poster && image(*poster)) out << " poster=\"" << uri(*poster) << "\"";
+        } else out << "<img alt=\"" << name << "\"";
+        if (width_twips>0) out << " data-w-twips=\"" << width_twips << "\"";
+        if (height_twips>0) out << " data-h-twips=\"" << height_twips << "\"";
+        out << " style=\"max-width:100%;height:auto\" src=\"" << uri(media)
+            << (video ? "\"></video>" : "\"/>");
+    } else if (poster && image(*poster)) {
+        out << "<img alt=\"" << name << "\" src=\"" << uri(*poster) << "\"/>";
+    }
+    out << "<figcaption data-oaiof-caption=\"1\">" << name;
+    if (!media.note.empty()) out << " · " << xml_escape(media.note);
+    out << "</figcaption></figure>";
+    return out.str();
+}
+
 std::string model_to_html_body(const DocumentModel& model) {
     std::ostringstream oss;
+    int list = 0;
+    auto set_list = [&](int kind) {
+        if (list == kind) return;
+        if (list) oss << (list == 2 ? "</ol>\n" : "</ul>\n");
+        list = kind;
+        if (list) oss << (list == 2 ? "<ol>\n" : "<ul>\n");
+    };
     for (const auto& blk : model.blocks) {
+        set_list(blk.kind == DocBlock::Kind::Paragraph ? blk.paragraph.list_type : 0);
         if (blk.kind == DocBlock::Kind::Paragraph) {
-            emit_html_paragraph(oss, blk.paragraph, false);
+            emit_html_paragraph(oss, blk.paragraph, false, blk.source_block);
         } else {
             const auto& tbl = blk.table;
-            oss << "<table style=\"border-collapse:collapse;width:100%;margin:10pt 0;\">\n";
+            oss << "<table data-oaiof-block=\"" << blk.source_block << "\" data-oaiof-align=\"" << tbl.align << "\" data-oaiof-grid=\"";
+            for (int width : tbl.col_widths_twips) oss << width << " ";
+            oss << "\" style=\"border-collapse:collapse;width:100%;margin:10pt 0;\">\n";
             for (const auto& row : tbl.rows) {
-                oss << "<tr>";
+                oss << (row.is_header ? "<tr data-oaiof-header=\"1\">" : "<tr>");
                 for (const auto& cell : row.cells) {
-                    oss << "<td style=\"";
+                    oss << "<td data-oaiof-cell=\"" << cell.width_twips << " " << cell.v_align << " "
+                        << cell.pad_top_twips << " " << cell.pad_right_twips << " " << cell.pad_bottom_twips << " " << cell.pad_left_twips;
+                    for (const auto* border : {&cell.top, &cell.right, &cell.bottom, &cell.left})
+                        oss << " " << (border->present ? border->size_eighth_pt : 0) << " " << color_to_hex(border->color);
+                    oss << "\" style=\"";
+                    if (cell.width_twips) oss << "width:" << cell.width_twips / 20.0 << "pt;";
                     if (cell.has_bg) oss << "background-color:#" << color_to_hex(cell.bg_color) << ";";
-                    if (cell.top.present) oss << "border-top:1px solid #" << color_to_hex(cell.top.color) << ";";
-                    if (cell.bottom.present) oss << "border-bottom:1px solid #" << color_to_hex(cell.bottom.color) << ";";
-                    if (cell.left.present) oss << "border-left:1px solid #" << color_to_hex(cell.left.color) << ";";
-                    if (cell.right.present) oss << "border-right:1px solid #" << color_to_hex(cell.right.color) << ";";
-                    if (!cell.top.present && !cell.bottom.present && !cell.left.present && !cell.right.present) {
-                        oss << "border:1px solid #d9e1f2;";
-                    }
+                    auto side = [&](const char* name, const BorderSpec& b) {
+                        oss << "border-" << name << ":";
+                        if (b.present) oss << b.size_eighth_pt / 8.0 << "pt solid #" << color_to_hex(b.color) << ";";
+                        else oss << "none;";
+                    };
+                    side("top", cell.top);
+                    side("right", cell.right);
+                    side("bottom", cell.bottom);
+                    side("left", cell.left);
                     oss << "padding:" << std::max(4, cell.pad_top_twips / 20) << "pt "
                         << std::max(6, cell.pad_left_twips / 20) << "pt;vertical-align:"
                         << (cell.v_align == 1 ? "middle" : (cell.v_align == 2 ? "bottom" : "top")) << ";\"";
@@ -1959,6 +2600,8 @@ std::string model_to_html_body(const DocumentModel& model) {
             oss << "</table>\n";
         }
     }
+    set_list(0);
+    for (const auto& item : model.media) oss << media_to_html(item);
     return oss.str();
 }
 
@@ -1974,7 +2617,7 @@ std::string model_to_full_html(const DocumentModel& model) {
 }
 
 bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out) {
-    out.blocks.clear();
+    out = {};
 
     std::vector<TextRun> style_stack;
     style_stack.push_back(TextRun{});
@@ -1982,6 +2625,10 @@ bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out
     Paragraph cur_p;
     bool has_open_p = false;
     bool skip_content = false;
+    bool preserve_space = false;
+    size_t paragraph_id = 0, table_id = 0;
+    size_t video_budget = media_preview_budget;
+    std::vector<int> lists;
 
     bool in_table = false;
     Table cur_table;
@@ -1996,7 +2643,10 @@ bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out
             cur_cell.paragraphs.push_back(std::move(cur_p));
         } else {
             out.blocks.push_back(DocBlock::make_paragraph(std::move(cur_p)));
+            out.blocks.back().source_block = paragraph_id;
         }
+        paragraph_id = 0;
+        preserve_space = false;
         cur_p = Paragraph{};
         has_open_p = false;
     };
@@ -2016,6 +2666,7 @@ bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out
                 prev_ws = false;
             }
         }
+        if (preserve_space) collapsed = std::move(decoded);
         if (trim_ascii(collapsed).empty() && !has_open_p) return;
         if (collapsed.empty()) return;
         if (!has_open_p) {
@@ -2056,9 +2707,40 @@ bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out
         std::string name = to_lower_ascii(raw_tag.substr(0, sp));
         std::string attrs = sp < raw_tag.size() ? raw_tag.substr(sp) : "";
 
+        if (skip_content && !(closing && (name == "head" || name == "style" || name == "script"))) continue;
+        if (!closing && name == "figure" && get_xml_attr_raw(attrs,"data-oaiof-media") == "attachment") {
+            out.media.push_back({get_xml_attr_raw(attrs,"data-oaiof-name"),{},{},
+                                 "未提取嵌入对象，请保留原文件。"});
+            continue;
+        }
+        // A generated media caption must not turn into an editable paragraph.
+        if (name == "figcaption" && !closing && get_xml_attr_raw(attrs,"data-oaiof-caption") == "1") {
+            auto end = html_utf8.find("</figcaption>",pos);
+            if (end!=std::string::npos) pos=end+13;
+            continue;
+        }
+        if (name == "ol" || name == "ul") {
+            flush_para();
+            if (!closing) lists.push_back(name == "ol" ? 2 : 1);
+            else if (!lists.empty()) lists.pop_back();
+            continue;
+        }
         if (!closing) {
             if (name == "head" || name == "style" || name == "script") {
                 skip_content = true;
+                continue;
+            }
+            if (name == "video") {
+                const auto src = get_xml_attr_raw(attrs,"src");
+                for (const auto mime : {"video/mp4","video/webm"}) {
+                    std::string prefix = std::string("data:")+mime+";base64,";
+                    if (!src.starts_with(prefix) || src.size()-prefix.size()>4*((video_budget+2)/3)) continue;
+                    auto data = base64_decode(src.substr(prefix.size()));
+                    if (!data.empty() && data.size()<=video_budget) {
+                        video_budget-=data.size();
+                        out.media.push_back({get_xml_attr_raw(attrs,"title"),mime,std::move(data),{}});
+                    }
+                }
                 continue;
             }
             if (name == "img") {
@@ -2083,7 +2765,7 @@ bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out
                 }
                 continue;
             }
-            if (name == "hr") {
+            if (name == "hr" || (name == "br" && get_xml_attr_raw(attrs, "data-oaiof-page-break") == "1")) {
                 if (!has_open_p) { cur_p = Paragraph{}; has_open_p = true; }
                 TextRun pb;
                 pb.is_page_break = true;
@@ -2094,17 +2776,34 @@ bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out
                 flush_para();
                 in_table = true;
                 cur_table = Table{};
+                table_id = std::max(0, parse_int_safe(get_xml_attr_raw(attrs, "data-oaiof-block")));
+                cur_table.align = parse_int_safe(get_xml_attr_raw(attrs, "data-oaiof-align"));
+                std::istringstream grid(get_xml_attr_raw(attrs, "data-oaiof-grid"));
+                for (int width; grid >> width;) cur_table.col_widths_twips.push_back(width);
                 continue;
             }
             if (name == "tr" && in_table) {
                 in_row = true;
                 cur_row = TableRow{};
+                cur_row.is_header = get_xml_attr_raw(attrs, "data-oaiof-header") == "1";
                 continue;
             }
             if ((name == "td" || name == "th") && in_row) {
                 in_cell = true;
                 cur_cell = TableCell{};
                 cur_cell.top.present = cur_cell.bottom.present = cur_cell.left.present = cur_cell.right.present = true;
+                std::istringstream meta(get_xml_attr_raw(attrs, "data-oaiof-cell"));
+                if (meta >> cur_cell.width_twips >> cur_cell.v_align >> cur_cell.pad_top_twips >> cur_cell.pad_right_twips
+                         >> cur_cell.pad_bottom_twips >> cur_cell.pad_left_twips) {
+                    for (auto* border : {&cur_cell.top, &cur_cell.right, &cur_cell.bottom, &cur_cell.left}) {
+                        std::string color;
+                        int width;
+                        if (!(meta >> width >> color)) break;
+                        border->present = width > 0;
+                        if (width > 0) border->size_eighth_pt = width;
+                        parse_color_css_or_hex(color, border->color);
+                    }
+                }
                 std::string span = get_xml_attr_raw(attrs, "colspan");
                 if (!span.empty()) cur_cell.grid_span = std::max(1, parse_int_safe(span, 1));
                 if (name == "th") {
@@ -2115,7 +2814,7 @@ bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out
                 if (name == "th") cell_style.bold = true;
                 std::string st = get_xml_attr_raw(attrs, "style");
                 if (!st.empty()) {
-                    parse_css_style(st, cell_style, nullptr);
+                    parse_css_style(st, cell_style, nullptr, &cur_cell);
                     if (cell_style.has_bg) {
                         cur_cell.has_bg = true;
                         cur_cell.bg_color = cell_style.bg_color;
@@ -2126,8 +2825,14 @@ bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out
                 continue;
             }
             if (name == "br") {
-                if (!has_open_p) { cur_p = Paragraph{}; has_open_p = true; }
-                flush_para();
+                if (!has_open_p) {
+                    has_open_p = true;
+                    flush_para();
+                } else if (!cur_p.runs.empty() || html_utf8.compare(pos, 2, "</") != 0) {
+                    auto line = style_stack.back();
+                    line.text = L"\n";
+                    cur_p.runs.push_back(std::move(line));
+                }
                 continue;
             }
             if (name == "p" || name == "div" || name == "h1" || name == "h2" || name == "h3" || name == "li") {
@@ -2138,14 +2843,29 @@ bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out
                 if (name == "h1") { cur_p.heading_level = 1; block_style.bold = true; block_style.font_size_pt = 22.0f; }
                 else if (name == "h2") { cur_p.heading_level = 2; block_style.bold = true; block_style.font_size_pt = 16.0f; }
                 else if (name == "h3") { cur_p.heading_level = 3; block_style.bold = true; block_style.font_size_pt = 13.5f; }
-                else if (name == "li") { cur_p.list_type = 1; }
+                else if (name == "li") {
+                    cur_p.list_type = lists.empty() ? 1 : lists.back();
+                    cur_p.heading_level = std::clamp(parse_int_safe(get_xml_attr_raw(attrs, "data-oaiof-heading")), 0, 3);
+                }
+                else cur_p.list_type = parse_int_safe(get_xml_attr_raw(attrs, "data-oaiof-list"));
+                paragraph_id = std::max(0, parse_int_safe(get_xml_attr_raw(attrs, "data-oaiof-block")));
+                std::istringstream spacing(get_xml_attr_raw(attrs, "data-oaiof-spacing"));
+                if (spacing >> cur_p.space_before_twips >> cur_p.space_after_twips >> cur_p.line_spacing_twips
+                            >> cur_p.line_rule_auto >> cur_p.indent_left_twips >> cur_p.indent_right_twips
+                            >> cur_p.first_line_twips >> cur_p.page_break_before) preserve_space = true;
                 std::string st = get_xml_attr_raw(attrs, "style");
                 if (!st.empty()) parse_css_style(st, block_style, &cur_p.align);
                 if (!self_closing) style_stack.push_back(block_style);
                 continue;
             }
-            if (!self_closing) {
+            if (!self_closing && (name == "b" || name == "strong" || name == "i" || name == "em" || name == "u" ||
+                                  name == "s" || name == "del" || name == "strike" || name == "span" || name == "font" || name == "a")) {
                 TextRun next_style = style_stack.back();
+                if (name == "font") {
+                    auto face = get_xml_attr_raw(attrs, "face");
+                    if (!face.empty()) next_style.font_family = utf8_to_wide(face);
+                    if (parse_color_css_or_hex(get_xml_attr_raw(attrs, "color"), next_style.color)) next_style.has_color = true;
+                }
                 if (name == "b" || name == "strong") next_style.bold = true;
                 else if (name == "i" || name == "em") next_style.italic = true;
                 else if (name == "u") next_style.underline = true;
@@ -2174,6 +2894,7 @@ bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out
             }
             if (name == "table" && in_table) {
                 out.blocks.push_back(DocBlock::make_table(std::move(cur_table)));
+                out.blocks.back().source_block = table_id;
                 cur_table = Table{};
                 in_table = false;
                 continue;
@@ -2184,7 +2905,7 @@ bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out
                 continue;
             }
             if (name == "b" || name == "strong" || name == "i" || name == "em" ||
-                name == "u" || name == "s" || name == "del" || name == "strike" || name == "span") {
+                name == "u" || name == "s" || name == "del" || name == "strike" || name == "span" || name == "font" || name == "a") {
                 if (style_stack.size() > 1) style_stack.pop_back();
             }
         }
@@ -2216,27 +2937,15 @@ std::string lowercase_ext_utf8(const std::string& path_utf8) {
     return to_lower_ascii(path_utf8.substr(dot));
 }
 
-bool is_readable_extension(const std::wstring& ext) {
-    return ext == L".docx" || ext == L".rtf" || ext == L".html" || ext == L".htm" ||
-           ext == L".md" || ext == L".markdown" || ext == L".txt";
-}
-
-bool is_writable_extension(const std::wstring& ext) {
-    return is_readable_extension(ext) || ext == L".pdf";
-}
-
-bool load_file_to_model_utf8(const std::string& path_utf8, DocumentModel& out_model, std::string* error) {
+bool load_text_document_utf8(const std::string& path_utf8, DocumentModel& out_model, std::string* error) {
     std::string ext = lowercase_ext_utf8(path_utf8);
-    if (ext == ".pdf") {
-        if (error) *error = "暂不支持直接打开编辑 PDF 文件，请选择 .docx / .rtf / .html / .md / .txt";
-        return false;
-    }
     if (ext != ".docx" && ext != ".rtf" && ext != ".html" && ext != ".htm" &&
         ext != ".md" && ext != ".markdown" && ext != ".txt") {
         if (error) *error = "不支持读取该文件格式";
         return false;
     }
 
+    out_model = {};
     if (ext == ".docx") return load_docx_model_utf8(path_utf8, out_model, error);
     if (ext == ".rtf") return load_rtf_model_utf8(path_utf8, out_model, error);
     if (ext == ".html" || ext == ".htm") {
@@ -2249,7 +2958,7 @@ bool load_file_to_model_utf8(const std::string& path_utf8, DocumentModel& out_mo
     return load_txt_model_utf8(path_utf8, out_model, error);
 }
 
-bool save_model_to_file_utf8(
+bool save_text_document_utf8(
     const DocumentModel& model,
     const std::string& path_utf8,
     void* native_editor_handle,
@@ -2266,18 +2975,12 @@ bool save_model_to_file_utf8(
     if (ext == ".html" || ext == ".htm") return write_file_bytes_utf8(path_utf8, model_to_full_html(model), error);
     if (ext == ".md" || ext == ".markdown") return save_markdown_model_utf8(model, path_utf8, error);
     if (ext == ".pdf") {
-        if (g_pdf_hook && g_pdf_hook(model, path_utf8, native_editor_handle)) {
+        if (model.media.empty() && g_pdf_hook && g_pdf_hook(model, path_utf8, native_editor_handle)) {
             return true;
         }
-        return write_fallback_pdf_utf8(model, path_utf8, error);
+        return write_portable_pdf(model, path_utf8, error);
     }
     return save_txt_model_utf8(model, path_utf8, error);
-}
-
-bool convert_file_utf8(const std::string& src_utf8, const std::string& dst_utf8, std::string* error) {
-    DocumentModel model;
-    if (!load_file_to_model_utf8(src_utf8, model, error)) return false;
-    return save_model_to_file_utf8(model, dst_utf8, nullptr, error);
 }
 
 bool load_file_to_model(const std::wstring& path, DocumentModel& out_model, std::string* error) {

@@ -1,0 +1,22 @@
+{
+  "name": "oaiof-media-fixtures",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "generate": "node generate.cjs",
+    "verify": "node verify.cjs",
+    "test": "node generate.cjs && node verify.cjs"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "@xmldom/xmldom": "0.9.12",
+    "cfb": "1.2.2",
+    "fflate": "0.8.2",
+    "pdfjs-dist": "6.5.438",
+    "pdfkit": "0.17.2",
+    "pptxgenjs": "4.0.1"
+  }
+}

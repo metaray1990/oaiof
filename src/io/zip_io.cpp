@@ -274,8 +274,12 @@ struct HuffmanTree {
 
 } // namespace
 
-bool inflate_raw(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, std::string* error) {
+bool inflate_raw(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, std::string* error, size_t limit) {
     out.clear();
+    auto too_large = [&]() {
+        if (error) *error = "解压数据超出预期大小";
+        return false;
+    };
     BitReader br(src, src_len);
 
     static const int len_base[29] = {
@@ -319,6 +323,7 @@ bool inflate_raw(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, 
                 return false;
             }
             size_t old_sz = out.size();
+            if (len > limit - old_sz) return too_large();
             out.resize(old_sz + len);
             if (!br.read_aligned_bytes(out.data() + old_sz, len)) {
                 if (error) *error = "Deflate 未压缩块数据截断";
@@ -420,6 +425,7 @@ bool inflate_raw(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, 
                 return false;
             }
             if (sym < 256) {
+                if (out.size() >= limit) return too_large();
                 out.push_back(static_cast<uint8_t>(sym));
             } else if (sym == 256) {
                 break;
@@ -446,6 +452,7 @@ bool inflate_raw(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, 
                     return false;
                 }
 
+                if (static_cast<size_t>(length) > limit - out.size()) return too_large();
                 for (int k = 0; k < length; ++k) {
                     uint8_t b = out[out.size() - distance];
                     out.push_back(b);
@@ -571,7 +578,8 @@ bool ZipReader::read_entry(const std::string& path_utf8, std::string& out, std::
     if (info.method == 0) {
         decompressed.assign(payload, payload + info.comp_size);
     } else if (info.method == 8) {
-        if (!inflate_raw(payload, info.comp_size, decompressed, error)) return false;
+        if (!inflate_raw(payload, info.comp_size, decompressed, error,
+                         std::min<size_t>(info.uncomp_size,128u*1024*1024))) return false;
     } else {
         if (error) *error = "不支持的 ZIP 压缩算法";
         return false;

@@ -17,6 +17,7 @@
 
 #include "core/document_model.hpp"
 #include "io/converter.hpp"
+#include "io/zip_io.hpp"
 
 namespace oaiof {
 
@@ -276,37 +277,105 @@ Json make_error_result(const std::string& msg) {
     return make_tool_result(obj, true);
 }
 
-void parse_markdown_lines_into_model(const std::string& content_u8, const std::wstring& font_family, float font_size_pt, DocumentModel& out) {
-    std::wstring w = utf8_to_wide(content_u8);
-    out.blocks.clear();
-    size_t start = 0;
-    while (start <= w.size()) {
-        size_t end = w.find(L'\n', start);
-        std::wstring line = (end == std::wstring::npos) ? w.substr(start) : w.substr(start, end - start);
-        if (!line.empty() && line.back() == L'\r') line.pop_back();
-
-        Paragraph p;
-        TextRun r;
-        r.font_family = font_family;
-        r.font_size_pt = font_size_pt;
-
-        if (line.rfind(L"### ", 0) == 0) {
-            p.heading_level = 3; r.bold = true; r.font_size_pt = 13.5f; r.text = line.substr(4);
-        } else if (line.rfind(L"## ", 0) == 0) {
-            p.heading_level = 2; r.bold = true; r.font_size_pt = 16.0f; r.text = line.substr(3);
-        } else if (line.rfind(L"# ", 0) == 0) {
-            p.heading_level = 1; r.bold = true; r.font_size_pt = 22.0f; r.text = line.substr(2);
-        } else if (line.rfind(L"- ", 0) == 0 || line.rfind(L"* ", 0) == 0) {
-            p.list_type = 1; r.text = line.substr(2);
-        } else {
-            r.text = line;
+// Match across adjacent styled runs without joining unrelated cells, images or pages.
+// Apply matches from the end so every original offset stays valid. Replacement
+// text inherits the style of its first character.
+size_t replace_paragraph(Paragraph& p,const std::wstring& needle,const std::wstring& repl,
+                         bool sensitive,bool all) {
+    size_t count=0;
+    for(size_t begin=0;begin<p.runs.size();) {
+        auto& first=p.runs[begin];
+        if(first.is_image || first.is_page_break) { ++begin; continue; }
+        size_t end=begin;
+        std::vector<size_t> offsets;
+        std::wstring text;
+        while(end<p.runs.size() && !p.runs[end].is_image && !p.runs[end].is_page_break) {
+            offsets.push_back(text.size());
+            text+=p.runs[end++].text;
         }
-        if (!r.text.empty()) p.runs.push_back(std::move(r));
-        out.blocks.push_back(DocBlock::make_paragraph(std::move(p)));
-        if (end == std::wstring::npos) break;
-        start = end + 1;
+        std::vector<size_t> hits;
+        for (auto it=text.begin();it!=text.end();) {
+            auto hit=std::search(it,text.end(),needle.begin(),needle.end(),[&](wchar_t a,wchar_t b){
+                return sensitive?a==b:std::towlower(a)==std::towlower(b);
+            });
+            if(hit==text.end()) break;
+            hits.push_back(size_t(hit-text.begin()));
+            if(!all) break;
+            it=hit+needle.size();
+        }
+        auto run=[&](size_t pos) {
+            return size_t(std::upper_bound(offsets.begin(),offsets.end(),pos)-offsets.begin()-1);
+        };
+        for(auto hit=hits.rbegin();hit!=hits.rend();++hit) {
+            const size_t a=run(*hit), b=run(*hit+needle.size()-1);
+            auto& start=p.runs[begin+a].text;
+            if (a==b) start.replace(*hit-offsets[a],needle.size(),repl);
+            else {
+                start.replace(*hit-offsets[a],std::wstring::npos,repl);
+                for(size_t i=a+1;i<b;++i) p.runs[begin+i].text.clear();
+                p.runs[begin+b].text.erase(0,*hit+needle.size()-offsets[b]);
+            }
+            ++count;
+        }
+        if (!all && count) break;
+        begin=end;
     }
-    if (out.blocks.empty()) out.blocks.push_back(DocBlock::make_paragraph());
+    return count;
+}
+
+std::wstring html_escape(const std::wstring& s) {
+    std::wstring result;
+    for(auto c:s) {
+        if(c==L'&') result+=L"&amp;";
+        else if(c==L'<') result+=L"&lt;";
+        else if(c==L'>') result+=L"&gt;";
+        else result+=c;
+    }
+    return result;
+}
+size_t replace_office_text(std::string& html,const std::wstring& needle,const std::wstring& repl,
+                           bool sensitive,bool all) {
+    size_t count=0;
+    // Only edit text nodes produced by the grid/slide writer, never attributes
+    // or cached formula results. HTML entities are decoded before matching.
+    std::string result;
+    bool formula=false;
+    for (size_t pos=0; pos<html.size();) {
+        if (html.compare(pos,25,"<figure data-oaiof-media=")==0) {
+            const auto end=html.find("</figure>",pos);
+            if (end==std::string::npos) break;
+            result.append(html,pos,end+9-pos);
+            pos=end+9;
+            continue;
+        }
+        if (html[pos]=='<') {
+            size_t next=html.find('>',pos);
+            if (next==std::string::npos) { result+=html.substr(pos); break; }
+            auto tag=html.substr(pos,next-pos+1);
+            if (tag.starts_with("<td")) formula=tag.find("data-oaiof-formula=")!=std::string::npos;
+            if (tag=="</td>") formula=false;
+            result+=tag;
+            pos=next+1;
+        } else {
+            auto next=html.find('<',pos);
+            if (next==std::string::npos) next=html.size();
+            auto original=html.substr(pos,next-pos);
+            size_t n=0;
+            std::wstring value;
+            if (!formula && (all || !count)) {
+                value=utf8_to_wide(original);
+                for (auto pair:{std::pair{L"&lt;",L"<"},std::pair{L"&gt;",L">"},
+                                std::pair{L"&quot;",L"\""},std::pair{L"&#39;",L"'"},std::pair{L"&amp;",L"&"}})
+                    replace_in_wstring(value,pair.first,pair.second,true,true);
+                n=replace_in_wstring(value,needle,repl,sensitive,all);
+            }
+            result+=n?wide_to_utf8(html_escape(value)):original;
+            count+=n;
+            pos=next;
+        }
+    }
+    if (count) html.swap(result);
+    return count;
 }
 
 } // namespace
@@ -316,7 +385,7 @@ Json McpServer::list_tools_payload() const {
 
     {
         Json props = Json::object();
-        props["path"] = make_prop("string", "文档文件路径 (.docx, .rtf, .html, .md, .txt)");
+        props["path"] = make_prop("string", "文档文件路径 (Office、PDF、CSV、TSV 或文本)");
         tools.push_back(make_tool_schema(
             "doc_inspect",
             "检查文档元数据、块数/表格数/图片数、中英文字数统计以及标题大纲。",
@@ -325,7 +394,7 @@ Json McpServer::list_tools_payload() const {
     {
         Json props = Json::object();
         props["path"] = make_prop("string", "文档文件路径");
-        props["format"] = make_prop("string", "返回格式: markdown (默认) | text | html | blocks_json");
+        props["format"] = make_prop("string", "返回格式: markdown (默认) | text | html | blocks_json | editable_html (完整编辑视图，不分页)");
         props["offset"] = make_prop("integer", "起始 block 索引 (默认 0)");
         props["limit"] = make_prop("integer", "最多返回的 block 数量 (默认 100)");
         tools.push_back(make_tool_schema(
@@ -335,8 +404,9 @@ Json McpServer::list_tools_payload() const {
     }
     {
         Json props = Json::object();
-        props["path"] = make_prop("string", "要创建的目标文件路径 (.docx/.rtf/.html/.md/.txt/.pdf)");
+        props["path"] = make_prop("string", "要创建的目标文件路径 (.docx/.xlsx/.pptx/.csv/.tsv/.rtf/.html/.md/.txt/.pdf 等)");
         props["content"] = make_prop("string", "初始文档内容（可选）");
+        props["source_path"] = make_prop("string", "可选，保存 editable_html 时关联原始文件以保留原包结构。");
         props["content_format"] = make_prop("string", "初始内容格式: markdown (默认) | html | text");
         props["font_family"] = make_prop("string", "默认字体，如 Microsoft YaHei / SimSun");
         props["font_size_pt"] = make_prop("number", "默认字号 (pt)，默认 12");
@@ -390,7 +460,7 @@ Json McpServer::list_tools_payload() const {
         props["replace_all"] = make_prop("boolean", "是否全部替换，默认 true");
         tools.push_back(make_tool_schema(
             "doc_replace_text",
-            "在文档正文和表格单元格中查找替换文本，完整保留既有格式、表格与图片。",
+            "在文档正文和表格单元格中查找替换文本，支持混合样式文字及表格和演示文稿中的普通文本。",
             std::move(props), {"path", "find", "replace"}));
     }
     {
@@ -420,16 +490,16 @@ Json McpServer::list_tools_payload() const {
     }
     {
         Json props = Json::object();
-        props["src_path"] = make_prop("string", "源文档路径 (.docx/.rtf/.html/.md/.txt)");
-        props["dst_path"] = make_prop("string", "目标输出路径 (.docx/.rtf/.html/.md/.txt/.pdf)");
+        props["src_path"] = make_prop("string", "源路径（Office、PDF、CSV、TSV 或文本）");
+        props["dst_path"] = make_prop("string", "目标输出路径 (.docx/.xlsx/.pptx/.csv/.tsv/.rtf/.html/.md/.txt/.pdf 等)");
         tools.push_back(make_tool_schema(
             "doc_convert",
-            "将文档无损或高保真转换为目标格式（含 PDF 导出）。",
+            "转换并导出副本，跨格式转换可能损失源格式特有内容。",
             std::move(props), {"src_path", "dst_path"}));
     }
     {
         Json props = Json::object();
-        props["path"] = make_prop("string", "源文档路径 (.docx/.html)");
+        props["path"] = make_prop("string", "包含嵌入图片的文档、工作簿或演示文稿路径");
         props["output_dir"] = make_prop("string", "导出图片的目标目录");
         tools.push_back(make_tool_schema(
             "doc_extract_images",
@@ -442,17 +512,39 @@ Json McpServer::list_tools_payload() const {
     return res;
 }
 
+std::shared_ptr<const DocumentModel> McpServer::read_snapshot(const std::string& path, std::string* error) {
+    std::error_code ec;
+    auto file=u8_path(path);
+    const auto stamp=fs::last_write_time(file,ec);
+    const auto bytes=ec?0:fs::file_size(file,ec);
+    const bool small=!ec && bytes<=8*1024*1024;
+    if(small && last_read_ && last_read_->source_path==path &&
+       stamp==last_write_ && bytes==last_bytes_) return last_read_;
+    last_read_.reset();
+    auto model=std::make_shared<DocumentModel>();
+    if(!load_file_to_model_utf8(path,*model,error)) return {};
+    if(small && model->blocks.size()<=50000 && model->image_count()==0 && model->media.empty() &&
+       model->table_count()==0 && stamp==fs::last_write_time(file,ec) && !ec) {
+        last_read_=model;
+        last_write_=stamp;
+        last_bytes_=bytes;
+    }
+    return model;
+}
+
 Json McpServer::call_tool(const std::string& name, const Json& args, bool& is_error) {
     is_error = false;
     std::string err;
+    if(name!="doc_read" && name!="doc_inspect") last_read_.reset();
 
     if (name == "doc_inspect") {
         std::string path = args.get_string("path");
-        DocumentModel model;
-        if (!load_file_to_model_utf8(path, model, &err)) {
+        auto snapshot=read_snapshot(path,&err);
+        if (!snapshot) {
             is_error = true;
             return make_error_result(err);
         }
+        const auto& model=*snapshot;
         auto stats = model.compute_stats();
         std::error_code ec;
         uintmax_t bytes = fs::file_size(u8_path(path), ec);
@@ -484,6 +576,33 @@ Json McpServer::call_tool(const std::string& name, const Json& args, bool& is_er
         out["paragraph_count"] = model.paragraph_count();
         out["table_count"] = model.table_count();
         out["image_count"] = model.image_count();
+        size_t videos=0;
+        Json media=Json::array();
+        for (const auto& file:model.media) {
+            Json item=Json::object();
+            item["name"]=file.name;
+            item["mime"]=file.mime;
+            item["preview_bytes"]=file.data.size();
+            if (!file.note.empty()) item["note"]=file.note;
+            if (!file.data.empty() && file.mime.starts_with("video/")) ++videos;
+            media.push_back(std::move(item));
+        }
+        out["video_count"]=videos;
+        out["media"]=std::move(media);
+        const auto ext=lowercase_ext_utf8(path);
+        if (ext==".pdf") {
+            size_t pages=1;
+            for (const auto& b:model.blocks) if(b.paragraph.page_break_before) ++pages;
+            out["page_count"]=pages;
+        }
+        if (ext==".xlsx" || ext==".pptx") {
+            if(ext==".xlsx") out["sheet_count"]=model.table_count();
+            else {
+                size_t slides=1;
+                for(const auto& b:model.blocks) if(b.paragraph.page_break_before) ++slides;
+                out["slide_count"]=slides;
+            }
+        }
         out["stats"] = std::move(st);
         out["outline"] = std::move(outline);
         return make_tool_result(out, false);
@@ -492,21 +611,30 @@ Json McpServer::call_tool(const std::string& name, const Json& args, bool& is_er
     if (name == "doc_read") {
         std::string path = args.get_string("path");
         std::string fmt = to_lower_ascii(args.get_string("format", "markdown"));
+        if (fmt=="editable_html") {
+            std::string html;
+            if (!load_editable_html(path,html,&err)) { is_error=true; return make_error_result(err); }
+            Json result=Json::object();
+            result["path"]=path;
+            result["format"]=fmt;
+            result["content"]=std::move(html);
+            return make_tool_result(result,false);
+        }
         int64_t offset = std::max<int64_t>(0, args.get_int("offset", 0));
         int64_t limit = std::max<int64_t>(1, args.get_int("limit", 100));
 
-        DocumentModel model;
-        if (!load_file_to_model_utf8(path, model, &err)) {
+        auto snapshot=read_snapshot(path,&err);
+        if (!snapshot) {
             is_error = true;
             return make_error_result(err);
         }
-
+        const auto& model=*snapshot;
         size_t total = model.blocks.size();
         size_t start = std::min(static_cast<size_t>(offset), total);
-        size_t end = std::min(start + static_cast<size_t>(limit), total);
+        size_t end = start + std::min(static_cast<size_t>(limit),total-start);
 
         DocumentModel sliced;
-        for (size_t i = start; i < end; ++i) {
+        for (size_t i = start; fmt!="blocks_json" && i < end; ++i) {
             sliced.blocks.push_back(model.blocks[i]);
         }
 
@@ -571,10 +699,30 @@ Json McpServer::call_tool(const std::string& name, const Json& args, bool& is_er
                 s = e + 1;
             }
         } else {
-            parse_markdown_lines_into_model(content, font_w, font_pt, model);
+            if (!parse_markdown_string_to_model(content,model,&err)) {
+                is_error=true;
+                return make_error_result(err);
+            }
+            for(auto& b:model.blocks) {
+                auto style=[&](Paragraph& p) {
+                    for(auto& r:p.runs) {
+                        if(args.contains("font_family")) r.font_family=font_w;
+                        if(!p.heading_level && args.contains("font_size_pt")) r.font_size_pt=font_pt;
+                    }
+                };
+                if (b.kind==DocBlock::Kind::Paragraph) style(b.paragraph);
+                else for(auto& row:b.table.rows) for(auto& c:row.cells) for(auto& p:c.paragraphs) style(p);
+            }
         }
 
-        if (!save_model_to_file_utf8(model, path, nullptr, &err)) {
+        auto original=args.get_string("source_path");
+        if (!original.empty() && cfmt!="html") {
+            is_error=true;
+            return make_error_result("source_path requires content_format=html");
+        }
+        const bool saved=cfmt=="html"?save_edited_html(content,original,path,&err):
+            save_model_to_file_utf8(model,path,nullptr,&err);
+        if (!saved) {
             is_error = true;
             return make_error_result(err);
         }
@@ -732,6 +880,15 @@ Json McpServer::call_tool(const std::string& name, const Json& args, bool& is_er
             is_error = true;
             return make_error_result("find parameter cannot be empty");
         }
+        if (is_office_grid_or_deck(path)) {
+            std::string html;
+            if (!load_editable_html(path,html,&err)) {is_error=true;return make_error_result(err);}
+            auto count=replace_office_text(html,needle,repl,case_sens,rep_all);
+            if (count && !save_edited_html(html,path,path,&err)) {is_error=true;return make_error_result(err);}
+            Json out=Json::object();
+            out["path"]=path; out["replacements"]=count;
+            return make_tool_result(out,false);
+        }
         DocumentModel model;
         if (!load_file_to_model_utf8(path, model, &err)) {
             is_error = true;
@@ -740,12 +897,7 @@ Json McpServer::call_tool(const std::string& name, const Json& args, bool& is_er
 
         size_t total_repl = 0;
         auto process_para = [&](Paragraph& p) {
-            for (auto& r : p.runs) {
-                if (r.is_image || r.is_page_break) continue;
-                size_t n = replace_in_wstring(r.text, needle, repl, case_sens, rep_all);
-                total_repl += n;
-                if (!rep_all && total_repl > 0) return;
-            }
+            total_repl+=replace_paragraph(p,needle,repl,case_sens,rep_all);
         };
 
         for (auto& blk : model.blocks) {
@@ -889,35 +1041,67 @@ Json McpServer::call_tool(const std::string& name, const Json& args, bool& is_er
         fs::path dir_p = u8_path(out_dir);
         std::error_code ec;
         fs::create_directories(dir_p, ec);
+        if (ec) {
+            is_error = true;
+            return make_error_result("无法创建图片目录");
+        }
 
         Json images = Json::array();
         size_t img_seq = 0;
+        const auto suffix=lowercase_ext_utf8(path);
+        const bool raw_parts=suffix==".xlsx" || suffix==".pptx";
+        if (raw_parts) {
+            ZipReader zip;
+            if (!zip.open_file_utf8(path,&err)) {is_error=true;return make_error_result(err);}
+            for(auto& member:zip.entry_names()) {
+                if (!member.starts_with(suffix==".xlsx"?"xl/media/":"ppt/media/")) continue;
+                auto ext=lowercase_ext_utf8(member);
+                if (ext!=".png" && ext!=".jpg" && ext!=".jpeg") continue;
+                std::string data;
+                std::string fname="image_"+std::to_string(++img_seq)+ext;
+                auto output=to_u8_str(dir_p/fname);
+                if(!zip.read_entry(member,data,&err) || !write_bytes_atomically(output,data,&err)) {
+                    is_error=true;
+                    return make_error_result(err);
+                }
+                Json image=Json::object();
+                image["index"]=img_seq;
+                image["member"]=member;
+                image["file_name"]=fname;
+                image["path"]=output;
+                image["format"]=ext.substr(1);
+                image["bytes"]=data.size();
+                images.push_back(std::move(image));
+            }
+        }
         auto scan_para = [&](const Paragraph& p, size_t b_idx) {
+            if (is_error) return;
             for (const auto& r : p.runs) {
                 if (!r.is_image || r.image.data.empty()) continue;
                 ++img_seq;
                 std::string ext = (r.image.format == "jpeg" || r.image.format == "jpg") ? "jpg" : "png";
                 std::string fname = "image_" + std::to_string(img_seq) + "." + ext;
                 fs::path dst_p = dir_p / fname;
-                std::ofstream ofs(dst_p, std::ios::binary | std::ios::trunc);
-                if (ofs) {
-                    ofs.write(reinterpret_cast<const char*>(r.image.data.data()),
-                              static_cast<std::streamsize>(r.image.data.size()));
-                    Json ij = Json::object();
-                    ij["index"] = img_seq;
-                    ij["block_index"] = b_idx;
-                    ij["file_name"] = fname;
-                    ij["path"] = to_u8_str(dst_p);
-                    ij["format"] = r.image.format;
-                    ij["bytes"] = r.image.data.size();
-                    ij["width_twips"] = r.image.width_twips;
-                    ij["height_twips"] = r.image.height_twips;
-                    images.push_back(std::move(ij));
+                const std::string data(r.image.data.begin(), r.image.data.end());
+                if (!write_bytes_atomically(to_u8_str(dst_p), data, &err)) {
+                    is_error = true;
+                    return;
                 }
+                Json ij = Json::object();
+                ij["index"] = img_seq;
+                ij["block_index"] = b_idx;
+                ij["file_name"] = fname;
+                ij["path"] = to_u8_str(dst_p);
+                ij["format"] = r.image.format;
+                ij["bytes"] = r.image.data.size();
+                ij["width_twips"] = r.image.width_twips;
+                ij["height_twips"] = r.image.height_twips;
+                images.push_back(std::move(ij));
             }
         };
 
-        for (size_t i = 0; i < model.blocks.size(); ++i) {
+        // Drawing previews refer to parts already extracted from this package.
+        for (size_t i = 0; !raw_parts && i < model.blocks.size(); ++i) {
             const auto& blk = model.blocks[i];
             if (blk.kind == DocBlock::Kind::Paragraph) {
                 scan_para(blk.paragraph, i);
@@ -930,6 +1114,7 @@ Json McpServer::call_tool(const std::string& name, const Json& args, bool& is_er
             }
         }
 
+        if (is_error) return make_error_result(err);
         Json out = Json::object();
         out["source_path"] = path;
         out["output_dir"] = out_dir;
@@ -977,7 +1162,7 @@ std::optional<Json> McpServer::handle_request(const Json& req) {
 
         Json info = Json::object();
         info["name"] = "oaiof-mcp";
-        info["version"] = "0.2.0";
+        info["version"] = "0.3.3";
         result["serverInfo"] = std::move(info);
         result["instructions"] =
             "oaiof native C++20 Office MCP server. Use doc_inspect and doc_read to inspect documents, "
@@ -1010,7 +1195,11 @@ std::optional<Json> McpServer::handle_request(const Json& req) {
         const Json* args_ptr = params->find("arguments");
         Json args = (args_ptr && args_ptr->is_object()) ? *args_ptr : Json::object();
         bool is_err = false;
-        resp["result"] = call_tool(tool_name, args, is_err);
+        try {
+            resp["result"] = call_tool(tool_name, args, is_err);
+        } catch (const std::exception& ex) {
+            resp["result"] = make_error_result(ex.what());
+        }
         return resp;
     }
 

@@ -75,10 +75,31 @@
   .tab-close { font-size: 14px; color: #64748b; padding: 0 2px; border-radius: 3px; }
   .tab-close:hover { background: #cbd5e1; color: #0f172a; }
   .tab-add { margin-left: 4px; margin-bottom: 4px; }
+  [hidden] { display: none !important; }
+  button:disabled { opacity: .45; cursor: default; }
+  .section-bar { padding: 5px 10px; background: #fff; border-bottom: 1px solid var(--border); }
+  .section-bar select { max-width: 36vw; }
+  #cellValue { min-width: 140px; flex: 1; font: inherit; padding: 4px; border: 1px solid #cbd5e1; }
+  #cellAddress { min-width: 3em; font: 13px monospace; text-align: center; }
+  .notice { margin: 8px 0; color: #854d0e; font-size: 13px; line-height: 1.5; }
+  #docNotice { background: #fffbeb; margin: 0; padding: 4px 12px; }
+  .modal-actions { flex-wrap: wrap; }
 
   .canvas-scroll {
     flex: 1; overflow: auto; padding: 20px 16px; display: flex; justify-content: center; align-items: flex-start;
+    justify-content: safe center;
   }
+  .workspace { display: flex; flex: 1; min-height: 0; }
+  #mediaPanel {
+    width: clamp(270px, 28vw, 420px); overflow: auto; background: white;
+    border-left: 1px solid var(--border); padding: 0 16px; font-size: 13px;
+  }
+  #mediaPanel h3 { margin: 16px 0; font-size: 15px; }
+  #mediaPanel figure { margin: 0 0 20px; }
+  #mediaPanel img, #mediaPanel video { display: block; width: 100%; border-radius: 4px; }
+  #mediaPanel video { background: #101521; max-height: 55vh; }
+  #mediaPanel figcaption { color: #475569; margin-top: 6px; overflow-wrap: anywhere; }
+  #mediaPanel .media-error { color: #92400e; }
   .paper {
     width: 100%; max-width: 820px; min-height: 980px; background: #ffffff;
     border: 1px solid #d5dce6; box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
@@ -91,6 +112,34 @@
   .paper h1 { font-size: 17pt; color: #17365d; margin: 12pt 0 6pt 0; }
   .paper h2 { font-size: 13pt; color: #2f75b5; margin: 10pt 0 5pt 0; }
   .paper h3 { font-size: 12pt; color: #1e293b; margin: 8pt 0 4pt 0; }
+  .paper[data-kind="sheet"] { padding: 12px; max-width: none; min-height: 0; overflow: auto; }
+  .paper[data-kind="sheet"] table { margin: 0; width: auto; min-width: 100%; }
+  .paper[data-kind="sheet"] td, .paper[data-kind="sheet"] th { min-width: 100px; height: 32px; white-space: pre-wrap; }
+  .paper[data-kind="slide"] { max-width: 1040px; min-height: 0; aspect-ratio: 16/9; }
+  .paper[data-kind="slide"] h2 { font-size: 22pt; }
+  .paper[data-kind="slide"] [contenteditable], .paper[data-kind="page"] section { min-height: 1.6em; }
+  .paper [contenteditable]:focus { outline: 2px solid var(--primary); outline-offset: -1px; }
+  .paper[data-kind="slide"].positioned {
+    padding: 0; flex: none; max-width: none; aspect-ratio: auto;
+  }
+  .paper > section[data-oaiof-slide-size], .paper > section[data-oaiof-grid-size] { position: relative; }
+  .paper > section.slide-layout { display: flow-root; zoom: var(--slide-scale, 1); isolation: isolate; }
+  .paper > section[data-oaiof-grid-size] { zoom: var(--sheet-scale, 1); }
+  .paper[data-kind="slide"] [data-oaiof-rect][contenteditable] { min-height: 0; margin: 0; }
+  .paper > section > figure[data-oaiof-media] { margin: 0; }
+  .paper > section > figure[data-oaiof-media] :is(img, video) {
+    display: block; width: 100%; height: 100% !important;
+  }
+  .paper > section > figure[data-oaiof-media] video { object-fit: contain; background: #101521; }
+  .paper > section > figure[data-oaiof-media] figcaption { display: none; }
+  .paper > section > figure[data-oaiof-media] .media-error {
+    display: block; position: absolute; inset: 0 0 auto; padding: 4px; background: #fffbeb; color: #92400e;
+  }
+  .paper[data-kind="sheet"] [data-oaiof-grid-size] table { min-width: 0; }
+  .paper[data-kind="sheet"] [data-oaiof-grid-size] :is(td, th) {
+    min-width: 0; height: auto; padding: 0 2px; line-height: 1.1; white-space: pre; overflow: hidden;
+  }
+  .paper[data-kind="sheet"] [data-oaiof-gridlines="0"] :is(td, th) { border: none; }
 
   .status-bar {
     background: var(--bg-bar); border-top: 1px solid var(--border);
@@ -123,12 +172,36 @@
   .toast.show { opacity: 0.94; }
 
   @media (max-width: 768px) {
+    .workspace { flex-direction: column; }
+    #mediaPanel { width: 100%; max-height: 37vh; border: 0; border-top: 1px solid var(--border); }
+    #mediaItems { display: flex; gap: 14px; overflow-x: auto; }
+    #mediaPanel figure { flex: 0 0 min(75vw, 37vh); }
+    #mediaPanel h3 { margin: 6px 0; }
     .canvas-scroll { padding: 8px 4px; }
     .paper { padding: 20px 16px; min-height: 75vh; border-left: none; border-right: none; }
     .btn { padding: 6px 10px; font-size: 14px; }
     .status-hide-sm { display: none; }
   }
+  @media print {
+    @page { margin: 16mm; }
+    html, body, .app-shell, .workspace, .canvas-scroll, .paper, .paper[data-kind] {
+      display: block; height: auto; min-height: 0; width: 100%; max-width: none; margin: 0;
+      padding: 0; background: white; overflow: visible; border: none; box-shadow: none;
+      aspect-ratio: auto; transform: none !important;
+    }
+    .toolbar-wrap, .tab-bar, .status-bar, .section-bar, #docNotice, #mediaPanel, .modal-backdrop, .toast { display: none !important; }
+    .paper [contenteditable]:focus { outline: none; }
+    .paper > section + section { break-before: page; page-break-before: always; }
+    .paper[data-kind="slide"].positioned { width: 100% !important; }
+    .paper > section.slide-layout { zoom: var(--print-scale, 1); }
+    .paper > section[data-oaiof-grid-size] { zoom: 1; }
+    .paper tr, .paper img { break-inside: avoid; }
+    .paper h1, .paper h2, .paper h3 { break-after: avoid; }
+    .paper[data-kind="sheet"] table { width: 100%; table-layout: fixed; }
+    .paper[data-kind="sheet"] td, .paper[data-kind="sheet"] th { min-width: 0; overflow-wrap: anywhere; }
+  }
 </style>
+<style id="sectionDisplay" media="screen"></style>
 </head>
 <body>
 <div class="app-shell">
@@ -142,7 +215,9 @@
           <circle cx="60" cy="140" r="13" fill="#141A4A"/>
         </svg>
       </span>
-      <button class="btn" id="btnNew">新建</button>
+      <button class="btn" id="btnNew">新建文档</button>
+      <button class="btn" id="btnNewWorkbook">新建表格</button>
+      <button class="btn" id="btnNewSlides">新建演示</button>
       <button class="btn" id="btnOpen">打开</button>
       <button class="btn primary" id="btnSave">保存</button>
       <button class="btn" id="btnSaveAs">另存为</button>
@@ -156,6 +231,7 @@
       <div class="tb-sep"></div>
       <button class="btn" id="btnPdf">导出 PDF</button>
       <button class="btn" id="btnConvert">格式转换</button>
+      <button class="btn" id="draftToggle" hidden>本机草稿：关</button>
     </div>
     <div class="tb-row">
       <select class="ctrl" id="selHeading" title="段落样式">
@@ -214,9 +290,27 @@
   <div class="tab-bar" id="tabBar">
     <button class="btn tab-add" id="btnTabAdd">+ 新建</button>
   </div>
+  <div class="section-bar tb-row" id="sectionBar" hidden>
+    <button class="btn" id="prevSection" aria-label="上一项">‹</button>
+    <select class="ctrl" id="sectionPicker" aria-label="工作表、幻灯片或页面"></select>
+    <button class="btn" id="nextSection" aria-label="下一项">›</button>
+    <button class="btn" id="addSection"></button>
+    <button class="btn" id="addRow">追加行</button>
+    <button class="btn" id="addColumn">追加列</button>
+    <button class="btn" id="addText">添加文本框</button>
+    <span id="cellAddress"></span>
+    <input type="text" id="cellValue" autocomplete="off" aria-label="编辑单元格内容或公式" placeholder="单元格内容或 =公式，按 Enter 确认">
+  </div>
+  <div class="notice" id="docNotice" hidden></div>
 
-  <div class="canvas-scroll" id="canvasScroll">
-    <div class="paper" id="editor" contenteditable="true" spellcheck="false"></div>
+  <div class="workspace">
+    <div class="canvas-scroll" id="canvasScroll">
+      <div class="paper" id="editor" contenteditable="true" spellcheck="false"></div>
+    </div>
+    <aside id="mediaPanel" aria-labelledby="mediaTitle" hidden>
+      <h3 id="mediaTitle">嵌入媒体</h3>
+      <div id="mediaItems"></div>
+    </aside>
   </div>
 
   <div class="status-bar">
@@ -252,54 +346,182 @@
 <!-- Format Convert Modal -->
 <div class="modal-backdrop" id="convertModal">
   <div class="modal">
-    <h3>文档格式转换</h3>
+    <h3 id="convertTitle">文档格式转换</h3>
     <div class="field">
-      <label>目标格式（转换当前活动文档）</label>
-      <select id="convTargetExt">
-        <option value=".docx">Word 文档 (.docx)</option>
-        <option value=".pdf">PDF 文档 (.pdf)</option>
-        <option value=".rtf">RTF 富文本 (.rtf)</option>
-        <option value=".html">网页文件 (.html)</option>
-        <option value=".md">Markdown 文档 (.md)</option>
-        <option value=".txt">纯文本 (.txt)</option>
-      </select>
+      <label for="convTargetExt">目标格式</label>
+      <select id="convTargetExt"></select>
     </div>
+    <div id="conversionNotice" class="notice"></div>
     <div class="modal-actions">
-      <button class="btn primary" id="doConvertCurrent">另存并转换当前文档</button>
+      <button class="btn primary" id="doConvertCurrent">导出副本</button>
       <button class="btn" id="doConvertDiskFile">选择本地文件互转...</button>
       <button class="btn" id="closeConvertModal">关闭</button>
     </div>
   </div>
 </div>
 
+<div class="modal-backdrop" id="closeModal" role="dialog" aria-modal="true" aria-labelledby="closeTitle">
+  <div class="modal">
+    <h3 id="closeTitle">保存更改？</h3>
+    <div id="closeMessage"></div>
+    <div class="modal-actions">
+      <button class="btn primary" id="saveBeforeClose">保存</button>
+      <button class="btn" id="discardBeforeClose">放弃更改</button>
+      <button class="btn" id="cancelClose">取消</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="draftModal" role="dialog" aria-modal="true" aria-labelledby="draftTitle">
+  <div class="modal">
+    <h3 id="draftTitle">启用本机草稿？</h3>
+    <div id="draftInfo"></div>
+    <p class="notice">启用后，未保存文档的文件名、正文、格式和正文图片会以未加密形式留在此设备的浏览器存储中。媒体面板中的图片和视频仅保留在原文档。关闭此功能会清除草稿。请继续手动保存重要文件。</p>
+    <div class="modal-actions">
+      <button class="btn primary" id="draftAccept">启用</button>
+      <button class="btn" id="draftDecline">取消</button>
+    </div>
+  </div>
+</div>
+
 <input type="file" id="hiddenFileImg" accept="image/png,image/jpeg" style="display:none">
-<input type="file" id="hiddenFallbackOpen" accept=".docx,.rtf,.html,.htm,.md,.txt" style="display:none">
+<input type="file" id="hiddenFallbackOpen" accept=".html,.htm,.md,.txt" style="display:none">
 <div class="toast" id="toast"></div>
 
 <script>
 (function() {
-  const editor = document.getElementById('editor');
-  const tabBar = document.getElementById('tabBar');
-  const btnTabAdd = document.getElementById('btnTabAdd');
-  const statusPath = document.getElementById('statusPath');
-  const statusStats = document.getElementById('statusStats');
-  const statusPlatform = document.getElementById('statusPlatform');
-  const zoomRange = document.getElementById('zoomRange');
-  const zoomLabel = document.getElementById('zoomLabel');
-
-  let tabs = [];
-  let activeId = null;
-  let untitledSeq = 0;
-  let reqSeq = 0;
-  const pendingReqs = new Map();
+  const $ = id => document.getElementById(id);
+  const editor = $('editor'), tabBar = $('tabBar'), btnTabAdd = $('btnTabAdd');
+  const statusPath = $('statusPath'), statusStats = $('statusStats'), statusPlatform = $('statusPlatform');
+  const zoomRange = $('zoomRange'), zoomLabel = $('zoomLabel');
+  const tabs = [], pendingReqs = new Map();
+  let activeId = null, untitledSeq = 0, reqSeq = 0;
+  let activeCell = null, mobile = Boolean(window.oaiofAndroid), ios = false;
+  let sections = [], composing = false;
+  const nextReqId = () => 'req_' + (++reqSeq);
+  const currentTab = () => tabs.find(t => t.id === activeId);
+  const extension = name => ((name || '').match(/\.[^./\\]+$/) || [''])[0].toLowerCase();
+  const nativeOutputs = {
+    '.docx': 'Word 文档', '.xlsx': 'Excel 工作簿', '.pptx': 'PowerPoint 演示文稿',
+    '.pdf': 'PDF 文档', '.csv': '逗号分隔表格', '.tsv': '制表符分隔表格',
+    '.rtf': 'RTF 富文本', '.html': '网页文件', '.md': 'Markdown 文档', '.txt': '纯文本'
+  };
+  const officeOutputs = {
+    '.doc': 'Word 97–2003', '.xls': 'Excel 97–2003', '.ppt': 'PowerPoint 97–2003',
+    '.odt': 'OpenDocument 文本', '.ods': 'OpenDocument 表格', '.odp': 'OpenDocument 演示',
+    '.fodt': 'OpenDocument 平面 XML 文本', '.fods': 'OpenDocument 平面 XML 表格',
+    '.fodp': 'OpenDocument 平面 XML 演示'
+  };
+  const sourceOnly = new Set([
+    '.pdf', '.docm', '.dot', '.dotx', '.dotm', '.xlsm', '.xlsb', '.xlt', '.xltx', '.xltm',
+    '.pptm', '.pot', '.potx', '.potm', '.pps', '.ppsx', '.ppsm', '.wps', '.wpd', '.et',
+    '.dps', '.ott', '.ots', '.otp', '.sxw', '.abw', '.dbf', '.dif', '.slk', '.sxc', '.sxi',
+    ...Object.keys(officeOutputs)
+  ]);
+  function defaultExt(tab) {
+    const ext = extension(tab.path);
+    if (ext === '.htm') return '.html';
+    if (ext === '.markdown') return '.md';
+    if (ext in nativeOutputs && !sourceOnly.has(ext)) return ext;
+    if (tab.kind === 'sheet') return '.xlsx';
+    if (tab.kind === 'slide') return '.pptx';
+    return '.docx';
+  }
 
   function showToast(msg) {
-    const t = document.getElementById('toast');
+    const t = $('toast');
     t.textContent = msg;
     t.classList.add('show');
     clearTimeout(t._timer);
-    t._timer = setTimeout(() => t.classList.remove('show'), 2600);
+    t._timer = setTimeout(() => t.classList.remove('show'), 3800);
   }
+
+  const draftOpt = 'oaiof.drafts.enabled.v1', draftKey = 'oaiof.drafts.content.v1';
+  let draftStorage = null, draftsEnabled = false, recovery = null;
+  function draftStatus(warning = '') {
+    $('draftToggle').textContent = warning || (draftsEnabled ? '本机草稿：开' : '本机草稿：关');
+    if (warning) showToast(warning);
+  }
+  function storeDrafts() {
+    if (!draftsEnabled || recovery || !draftStorage) return;
+    try {
+      const dirty = tabs.filter(t => t.modified).map(t => ({ title: t.title, html: t.html }));
+      // Replace the single snapshot only after serialization succeeds. A quota
+      // failure leaves the previous snapshot and all live documents intact.
+      if (dirty.length) draftStorage.setItem(draftKey, JSON.stringify(dirty));
+      else draftStorage.removeItem(draftKey);
+      draftStatus();
+    } catch (_) {
+      draftStatus('草稿未更新，请手动保存');
+    }
+  }
+  function setupDrafts() {
+    try {
+      const storage = window.localStorage;
+      storage.setItem(draftOpt + '.probe', '1');
+      storage.removeItem(draftOpt + '.probe');
+      draftsEnabled = storage.getItem(draftOpt) === '1';
+      const raw = draftsEnabled && storage.getItem(draftKey);
+      draftStorage = storage;
+      $('draftToggle').hidden = false;
+      draftStatus();
+      if (!raw) return;
+      const items = JSON.parse(raw);
+      if (!Array.isArray(items) || !items.length || !items.every(t => t &&
+          typeof t.title === 'string' && typeof t.html === 'string')) throw Error();
+      recovery = items;
+      $('draftTitle').textContent = '发现 ' + items.length + ' 份未保存的本机草稿';
+      $('draftInfo').textContent = '恢复为新副本，不绑定原文件路径。请核对内容后另存。';
+      $('draftAccept').textContent = '恢复为副本';
+      $('draftDecline').textContent = '丢弃本机草稿';
+      $('draftModal').classList.add('open');
+    } catch (_) {
+      if (draftStorage) {
+        recovery = [];
+        draftStatus('草稿读取失败，点击关闭并清理');
+      }
+    }
+  }
+  $('draftToggle').onclick = () => {
+    if (!draftStorage) return;
+    if (!draftsEnabled) {
+      $('draftTitle').textContent = '启用本机草稿？';
+      $('draftInfo').textContent = '';
+      $('draftAccept').textContent = '启用';
+      $('draftDecline').textContent = '取消';
+      $('draftModal').classList.add('open');
+      return;
+    }
+    try {
+      draftStorage.removeItem(draftKey);
+      draftStorage.removeItem(draftOpt);
+      draftsEnabled = false;
+      recovery = null;
+      draftStatus();
+    } catch (_) { draftStatus('草稿未能清除，请重试'); }
+  };
+  $('draftDecline').onclick = () => {
+    $('draftModal').classList.remove('open');
+    if (recovery) { recovery = null; storeDrafts(); }
+  };
+  $('draftAccept').onclick = () => {
+    $('draftModal').classList.remove('open');
+    if (recovery) {
+      for (const item of recovery) {
+        const tab = newTab('恢复副本 ' + item.title, '', item.html);
+        tab.savedHtml = null;
+        tab.modified = true;
+      }
+      recovery = null;
+      renderTabs();
+    } else {
+      try {
+        draftStorage.setItem(draftOpt, '1');
+        draftsEnabled = true;
+      } catch (_) { showToast('无法启用本机草稿，请手动保存'); return; }
+    }
+    storeDrafts();
+  };
 
   function hasNativeHost() {
     return Boolean(
@@ -320,19 +542,312 @@
     }
   }
 
-  function nextReqId(cb) {
-    const id = 'req_' + (++reqSeq);
-    if (cb) pendingReqs.set(id, cb);
-    return id;
+  // Geometry from the Office reader uses CSS pixels in the source coordinate system.
+  function geometry(value, length) {
+    if (!value) return null;
+    const values = value.trim().split(/\s+/).map(Number);
+    return values.length === length && values.every(Number.isFinite) &&
+      values[length - 2] > 0 && values[length - 1] > 0 ? values : null;
   }
 
-  function currentTab() {
-    return tabs.find(t => t.id === activeId) || null;
+  function positionObject(node) {
+    const rect = geometry(node.dataset.oaiofRect, 4);
+    if (!rect) return false;
+    const [x, y, w, h] = rect;
+    Object.assign(node.style, { position: 'absolute', left: x + 'px', top: y + 'px',
+      width: w + 'px', height: h + 'px' });
+    const layer = Number(node.dataset.oaiofZ);
+    if (Number.isInteger(layer)) node.style.zIndex = layer;
+    return true;
   }
+
+  // Detach preview payloads before storing a tab. Original Office files supply
+  // their own media on save. Only conversions and exports need the full snapshot.
+  function splitMedia(tab) {
+    if (!tab.html.includes('data-oaiof-media=')) return;
+    const template = document.createElement('template');
+    template.innerHTML = tab.html;
+    const pages = Array.from(template.content.querySelectorAll('section'));
+    for (const figure of template.content.querySelectorAll('figure[data-oaiof-media]')) {
+      const index = pages.indexOf(figure.closest('section'));
+      const player = figure.querySelector('video,img');
+      if (player) player.addEventListener('error', () => {
+        const caption = figure.querySelector('figcaption');
+        if (!caption || caption.classList.contains('media-error')) return;
+        caption.classList.add('media-error');
+        caption.textContent += player.tagName === 'VIDEO' ? ' · 当前设备无法播放此视频' : ' · 无法显示此图片';
+      });
+      const page = pages[index];
+      const anchored = Boolean(player && figure.dataset.oaiofMedia !== 'attachment' && page &&
+        geometry(page.dataset.oaiofSlideSize || page.dataset.oaiofGridSize, 2) && positionObject(figure));
+      figure.remove();
+      tab.media.push({ index, figure, anchored });
+    }
+    tab.html = template.innerHTML;
+  }
+
+  function mountLayout(tab) {
+    for (const { index, figure, anchored } of tab.media) {
+      if (anchored && sections[index] && figure.parentElement !== sections[index]) sections[index].append(figure);
+    }
+    for (const page of sections) {
+      const grid = geometry(page.dataset.oaiofGridSize, 2);
+      if (grid) {
+        page.style.minWidth = grid[0] + 'px';
+        page.style.minHeight = grid[1] + 'px';
+      }
+      const slide = geometry(page.dataset.oaiofSlideSize, 2);
+      if (!slide) continue;
+      let positioned = false;
+      for (const node of page.children) {
+        if (positionObject(node)) positioned = true;
+      }
+      if (positioned) {
+        page.classList.add('slide-layout');
+        page.style.width = slide[0] + 'px';
+        page.style.setProperty('--print-scale', Math.min(1, (210 - 32) * 96 / 25.4 / slide[0]));
+        // Unplaced text and newly added boxes remain editable below the canvas.
+        page.style.paddingTop = slide[1] + 'px';
+      }
+    }
+  }
+
+  function fitSlide() {
+    const page = sections[currentTab()?.section];
+    const size = page?.classList.contains('slide-layout') && geometry(page.dataset.oaiofSlideSize, 2);
+    editor.classList.toggle('positioned', Boolean(size));
+    const zoom = Number(zoomRange.value) / 100;
+    editor.style.setProperty('--sheet-scale', zoom);
+    editor.style.transform = size || page?.dataset.oaiofGridSize || zoom === 1 ? '' : 'scale(' + zoom + ')';
+    if (!size) {
+      editor.style.removeProperty('--slide-scale');
+      editor.style.removeProperty('width');
+      return;
+    }
+    const canvas = $('canvasScroll'), css = getComputedStyle(canvas);
+    const w = canvas.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight) - 2;
+    const h = canvas.clientHeight - parseFloat(css.paddingTop) - parseFloat(css.paddingBottom) - 2;
+    if (w <= 0 || h <= 0) return;
+    const scale = Math.min(w / size[0], h / size[1]) * zoom;
+    editor.style.setProperty('--slide-scale', scale);
+    editor.style.width = (size[0] * scale + 2) + 'px';
+  }
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(fitSlide).observe($('canvasScroll'));
+  else window.addEventListener('resize', fitSlide);
+
+  function displayMedia(tab) {
+    const items = $('mediaItems');
+    const visible = tab.media.filter(m => !m.anchored && (m.index < 0 || m.index === tab.section));
+    for (const video of document.querySelectorAll('#mediaItems video, #editor figure video')) {
+      if (!video.paused) video.pause();
+    }
+    items.replaceChildren(...visible.map(m => m.figure));
+    $('mediaPanel').hidden = !visible.length;
+    $('mediaPanel').scrollTop = items.scrollLeft = 0;
+    $('mediaTitle').textContent = '嵌入媒体 (' + visible.length + ')';
+  }
+
+  // Copy only editable nodes. Cloning a playing video on every keystroke can
+  // restart the decoder and put megabytes of data URLs into each undo entry.
+  function editorSnapshot() {
+    if (!currentTab().media.some(m => m.anchored)) return editor.innerHTML;
+    const copy = editor.cloneNode(false);
+    for (const child of editor.childNodes) {
+      if (!child.matches?.('section')) {
+        copy.append(child.cloneNode(true));
+        continue;
+      }
+      const page = child.cloneNode(false);
+      for (const node of child.childNodes) {
+        if (!node.matches?.('figure[data-oaiof-media]')) page.append(node.cloneNode(true));
+      }
+      copy.append(page);
+    }
+    return copy.innerHTML;
+  }
+
+  function documentHtml(onlyActiveSheet = false, includeMedia = true) {
+    const tab = currentTab();
+    if (!sections.length && (!includeMedia || !tab.media.length)) return editor.innerHTML;
+    const copy = document.createElement('div');
+    copy.innerHTML = tab.html;
+    if (includeMedia && tab.media.length) {
+      const pages = copy.querySelectorAll('section');
+      for (const { index, figure } of tab.media) {
+        (pages[index] || copy).appendChild(figure.cloneNode(true));
+      }
+    }
+    if (onlyActiveSheet) {
+      copy.querySelectorAll('section[data-oaiof-sheet]').forEach((s, i) => {
+        if (i !== currentTab().section) s.remove();
+      });
+    }
+    for (const host of copy.querySelectorAll('[contenteditable="true"]')) host.removeAttribute('contenteditable');
+    return copy.innerHTML;
+  }
+
+  function makeSheet(name) {
+    return '<section data-oaiof-sheet="' + name + '"><table><tbody>' +
+      ('<tr>' + '<td></td>'.repeat(5) + '</tr>').repeat(8) + '</tbody></table></section>';
+  }
+  function makeSlide(index) {
+    return '<section data-oaiof-slide="' + index + '"><h2>幻灯片标题</h2><p>正文</p></section>';
+  }
+
+  function selectCell(cell) {
+    activeCell = cell;
+    let label = '';
+    if (cell) {
+      for (let i = cell.cellIndex + 1; i; i = Math.floor((i - 1) / 26)) {
+        label = String.fromCharCode(65 + (i - 1) % 26) + label;
+      }
+      label += cell.parentElement.rowIndex + 1;
+    }
+    $('cellAddress').textContent = label;
+    $('cellValue').disabled = !cell;
+    $('cellValue').value = !cell ? '' : cell.dataset.oaiofFormula ?
+      '=' + cell.dataset.oaiofFormula : cell.textContent;
+  }
+
+  function selectSection(index, scroll = true) {
+    const tab = currentTab();
+    tab.section = Math.max(0, Math.min(index, sections.length - 1));
+    const section = sections[tab.section];
+    $('sectionPicker').selectedIndex = tab.section;
+    $('prevSection').disabled = tab.section === 0;
+    $('nextSection').disabled = tab.section + 1 >= sections.length;
+    // The print stylesheet includes every page even when only one is on screen.
+    $('sectionDisplay').textContent = section ?
+      '#editor > section:not(:nth-child(' + (Array.from(editor.children).indexOf(section) + 1) +
+      ')) { display:none !important; }' : '';
+    selectCell(tab.kind === 'sheet' && section ? section.querySelector('td,th') : null);
+    displayMedia(tab);
+    fitSlide();
+    if (scroll) $('canvasScroll').scrollTop = 0;
+    updateStats();
+  }
+
+  function configureEditor() {
+    const tab = currentTab();
+    sections = Array.from(editor.children).filter(el => el.matches(
+      'section[data-oaiof-sheet],section[data-oaiof-slide],section[data-oaiof-page]'));
+    const first = sections[0];
+    tab.kind = !first ? 'document' : first.hasAttribute('data-oaiof-sheet') ? 'sheet' :
+      first.hasAttribute('data-oaiof-slide') ? 'slide' : 'page';
+    const sheet = tab.kind === 'sheet', slide = tab.kind === 'slide';
+    editor.dataset.kind = tab.kind;
+    editor.setAttribute('contenteditable', first ? 'false' : 'true');
+    $('sectionBar').hidden = !first;
+    $('addSection').hidden = !sheet && !slide;
+    $('addSection').textContent = sheet ? '+ 工作表' : '+ 幻灯片';
+    $('addText').hidden = !slide;
+    for (const id of ['addRow', 'addColumn', 'cellAddress', 'cellValue']) $(id).hidden = !sheet;
+    for (const id of ['btnInsertTable', 'btnInsertImg', 'selHeading', 'selFont', 'selSize', 'btnStrike',
+                      'btnAlignL', 'btnAlignC', 'btnAlignR', 'btnAlignJ', 'btnBullet', 'btnNumber']) {
+      $(id).disabled = sheet || slide;
+    }
+    for (const id of ['btnBold', 'btnItalic', 'btnUnder', 'pickFg', 'pickBg', 'btnClearFmt']) {
+      $(id).disabled = slide;
+    }
+    $('sectionPicker').innerHTML = '';
+    sections.forEach((section, index) => {
+      const label = sheet ? section.dataset.oaiofSheet : (slide ? '幻灯片 ' : '第 ') + (index + 1) + (slide ? '' : ' 页');
+      $('sectionPicker').add(new Option(label, String(index)));
+      if (sheet) {
+        for (const c of section.querySelectorAll('td,th')) c.setAttribute('contenteditable', 'true');
+      } else if (slide) {
+        for (const block of section.children) {
+          if (block.matches('h1,h2,h3,p,div,[data-oaiof-shape]')) block.setAttribute('contenteditable', 'true');
+        }
+      } else {
+        section.setAttribute('contenteditable', 'true');
+      }
+    });
+    mountLayout(tab);
+    updateNotice(tab);
+    selectSection(tab.section, false);
+  }
+
+  function updateNotice(tab) {
+    const ext = extension(tab.path);
+    let message = '';
+    if (ext === '.pdf') message = 'PDF 以分页内容导入。扫描图像不含可编辑文字。请另存副本，版式可能变化。';
+    else if (sourceOnly.has(ext)) message = '兼容模式。请另存为新文件，宏、模板及部分格式不会保留。';
+    if (tab.kind === 'sheet') message += ' 点击单元格编辑。公式显示缓存值，请在表格软件中重新计算。';
+    if (tab.kind === 'slide') message += ' 点击文本框编辑。复杂图形、母版和动画可能无法完整显示。';
+    if (tab.media.length) message += ' 媒体仅供预览。请保留原文件，转换格式可能丢失附件。';
+    $('docNotice').hidden = !message;
+    $('docNotice').textContent = message;
+  }
+
+  $('sectionPicker').onchange = e => selectSection(e.target.selectedIndex);
+  $('prevSection').onclick = () => selectSection(currentTab().section - 1);
+  $('nextSection').onclick = () => selectSection(currentTab().section + 1);
+  $('addSection').onclick = () => {
+    const tab = currentTab();
+    let n = sections.length + 1;
+    if (tab.kind === 'sheet') {
+      const names = new Set(sections.map(s => s.dataset.oaiofSheet.toLowerCase()));
+      while (names.has('sheet' + n)) ++n;
+      editor.insertAdjacentHTML('beforeend', makeSheet('Sheet' + n));
+    } else if (tab.kind === 'slide') {
+      editor.insertAdjacentHTML('beforeend', makeSlide(n));
+    } else return;
+    tab.section = sections.length;
+    configureEditor();
+    recordEdit();
+  };
+  $('addText').onclick = () => {
+    const block = document.createElement('p');
+    block.setAttribute('contenteditable', 'true');
+    block.textContent = '新文本框';
+    const page = sections[currentTab().section];
+    page.insertBefore(block, page.querySelector('figure[data-oaiof-media]'));
+    block.focus();
+    recordEdit();
+  };
+  function growSheet(column) {
+    const table = sections[currentTab().section].querySelector('table');
+    if (!table) return;
+    const width = Array.from(table.rows).reduce((m, row) => Math.max(m, row.cells.length), 1);
+    const columns = table.querySelector('colgroup');
+    if (column && columns) {
+      const col = document.createElement('col');
+      col.style.width = '64px';
+      columns.append(col);
+      table.style.width = (parseFloat(table.style.width) + 64) + 'px';
+    }
+    if (!table.rows.length || !column) table.insertRow();
+    for (const row of table.rows) {
+      while (row.cells.length < width + Number(column)) row.insertCell().setAttribute('contenteditable', 'true');
+    }
+    const cell = column ? table.rows[0].cells[width] : table.rows[table.rows.length - 1].cells[0];
+    cell.focus();
+    recordEdit();
+  }
+  $('addRow').onclick = () => growSheet(false);
+  $('addColumn').onclick = () => growSheet(true);
+  editor.addEventListener('focusin', e => {
+    if (currentTab().kind === 'sheet') selectCell(e.target.closest('td,th'));
+  });
+  function editedCell(cell) {
+    // Only the edited cell loses its old cached value/type. Formulas entered as
+    // "=..." are interpreted by the workbook writer.
+    cell.removeAttribute('data-oaiof-formula');
+    cell.removeAttribute('data-oaiof-type');
+  }
+  $('cellValue').oninput = e => {
+    if (!activeCell) return;
+    editedCell(activeCell);
+    activeCell.textContent = e.target.value;
+    recordEdit('cell', activeCell);
+  };
+  $('cellValue').onkeydown = e => {
+    if (e.key === 'Enter' && !e.isComposing && activeCell) activeCell.focus();
+  };
 
   function syncActiveTabContent() {
-    const cur = currentTab();
-    if (cur) cur.html = editor.innerHTML;
+    if (currentTab()) recordEdit();
   }
 
   function renderTabs() {
@@ -352,7 +867,7 @@
       tabBar.insertBefore(el, btnTabAdd);
     });
     const cur = currentTab();
-    statusPath.textContent = cur ? (cur.path || cur.title) : '';
+    statusPath.textContent = cur ? (mobile ? cur.title : cur.path || cur.title) : '';
   }
 
   function computeStatsClient(text) {
@@ -364,75 +879,257 @@
   }
 
   function updateStats() {
-    const st = computeStatsClient(editor.innerText || '');
-    statusStats.textContent = `字数: ${st.words} | 段落: ${st.paragraphs}`;
+    const st = computeStatsClient(editor.innerText || editor.textContent || '');
+    statusStats.textContent = '字数: ' + st.words + ' | 段落: ' + st.paragraphs;
+    const tab = currentTab();
+    $('btnUndo').disabled = !tab || tab.cursor < 1;
+    $('btnRedo').disabled = !tab || tab.cursor + 1 >= tab.history.length;
+  }
+
+  // Each tab owns its own history. Coalesce adjacent typing, but never merge
+  // an edit across a save, tab switch, composition or structural operation.
+  function caret() {
+    const selection = window.getSelection();
+    if (!selection || !editor.contains(selection.focusNode)) return null;
+    const path = [];
+    for (let node = selection.focusNode; node !== editor; node = node.parentNode) {
+      path.unshift(Array.prototype.indexOf.call(node.parentNode.childNodes, node));
+    }
+    return { path, offset: selection.focusOffset };
+  }
+  function restoreCaret(saved) {
+    if (!saved) return;
+    let node = editor;
+    for (const index of saved.path) {
+      node = node.childNodes[index];
+      if (!node) return;
+    }
+    const size = node.nodeType === 3 ? node.length : node.childNodes.length;
+    const parent = node.nodeType === 3 ? node.parentNode : node;
+    const host = parent.closest('[contenteditable="true"]');
+    if (host) host.focus();
+    window.getSelection().collapse(node, Math.min(size, saved.offset));
+  }
+
+  function recordEdit(type = '', target = null) {
+    const tab = currentTab();
+    const html = editorSnapshot();
+    if (html === tab.html) return;
+    const now = Date.now();
+    const merge = type && tab.lastType === type && tab.lastTarget === target &&
+      now - tab.lastTime < 700 && tab.cursor > 0;
+    tab.history.length = tab.cursor + 1;
+    if (merge) tab.history.pop();
+    tab.html = html;
+    tab.revision++;
+    const wasModified = tab.modified;
+    tab.modified = html !== tab.savedHtml;
+    tab.history.push({ html, section: tab.section, caret: caret() });
+    let units = tab.history.reduce((sum, item) => sum + item.html.length, 0);
+    while (tab.history.length > 2 && (tab.history.length > 60 || units > 16 * 1024 * 1024)) {
+      units -= tab.history.shift().html.length;
+    }
+    tab.cursor = tab.history.length - 1;
+    tab.lastType = type;
+    tab.lastTarget = target;
+    tab.lastTime = now;
+    if (wasModified !== tab.modified) renderTabs();
+    storeDrafts();
+    updateStats();
+  }
+
+  function historyStep(delta) {
+    const tab = currentTab(), entry = tab.history[tab.cursor + delta];
+    if (!entry) return;
+    tab.cursor += delta;
+    tab.html = entry.html;
+    tab.section = entry.section;
+    tab.lastType = '';
+    tab.lastTarget = null;
+    tab.revision++;
+    tab.modified = tab.html !== tab.savedHtml;
+    editor.innerHTML = tab.html;
+    configureEditor();
+    restoreCaret(entry.caret);
+    renderTabs();
+    storeDrafts();
   }
 
   function newTab(title, path, html) {
-    syncActiveTabContent();
     const id = 'tab_' + (++untitledSeq);
     const tab = {
-      id,
-      title: title || ('未命名文档 ' + untitledSeq),
-      path: path || '',
-      html: html || '<p><br></p>',
-      modified: false
+      id, title: title || ('未命名文档 ' + untitledSeq), path: path || '',
+      html: html || '<p><br></p>', section: 0, modified: false,
+      revision: 0, history: [], cursor: 0, scroll: 0, media: []
     };
+    splitMedia(tab);
     tabs.push(tab);
     selectTab(id);
     return tab;
   }
 
   function selectTab(id) {
-    syncActiveTabContent();
+    if (activeId === id) return;
+    const prev = currentTab();
+    if (prev) {
+      syncActiveTabContent();
+      prev.scroll = $('canvasScroll').scrollTop;
+      prev.lastType = '';
+      prev.lastTarget = null;
+    }
     activeId = id;
-    const cur = currentTab();
-    if (cur) {
-      editor.innerHTML = cur.html;
+    const tab = currentTab();
+    editor.innerHTML = tab.html;
+    configureEditor();
+    if (!tab.history.length) {
+      tab.savedHtml = tab.html = editorSnapshot();
+      tab.history.push({ html: tab.html, section: 0 });
     }
     renderTabs();
-    updateStats();
+    $('canvasScroll').scrollTop = tab.scroll;
   }
 
-  function closeTab(id) {
-    const idx = tabs.findIndex(t => t.id === id);
+  function removeTab(tab) {
+    const idx = tabs.indexOf(tab);
     if (idx < 0) return;
     tabs.splice(idx, 1);
-    if (tabs.length === 0) {
-      newTab();
-    } else if (activeId === id) {
-      const next = tabs[Math.min(idx, tabs.length - 1)];
-      activeId = next.id;
-      editor.innerHTML = next.html;
-    }
-    renderTabs();
-    updateStats();
+    releaseSource(tab.path);
+    storeDrafts();
+    if (!tabs.length) newTab();
+    else if (activeId === tab.id) selectTab(tabs[Math.min(idx, tabs.length - 1)].id);
+    else renderTabs();
+  }
+  function releaseSource(path) {
+    if (ios && path && !tabs.some(t => t.path === path)) postToHost({ action: 'releaseDocument', path });
   }
 
-  editor.addEventListener('input', () => {
-    const cur = currentTab();
-    if (cur && !cur.modified) {
-      cur.modified = true;
-      renderTabs();
+  let closeRequest = null;
+  function closeTab(id) {
+    syncActiveTabContent();
+    const tab = tabs.find(t => t.id === id);
+    if (!tab) return;
+    if (!tab.modified) { removeTab(tab); return; }
+    confirmClose(tab, false);
+  }
+  function requestClose() {
+    syncActiveTabContent();
+    const tab = tabs.find(t => t.modified);
+    if (tab) confirmClose(tab, true);
+    else postToHost({ action: 'closeWindow' });
+  }
+  function confirmClose(tab, windowClose) {
+    if (closeRequest) return;
+    selectTab(tab.id);
+    closeRequest = { tab, windowClose };
+    $('closeMessage').textContent = windowClose ?
+      '有 ' + tabs.filter(t => t.modified).length + ' 份文档尚未保存。是否保存「' + tab.title + '」？' :
+      '「' + tab.title + '」尚未保存。放弃后无法恢复。';
+    $('closeModal').classList.add('open');
+    $('cancelClose').focus();
+  }
+  function dismissClose() {
+    const request = closeRequest;
+    closeRequest = null;
+    $('closeModal').classList.remove('open');
+    return request;
+  }
+  $('cancelClose').onclick = dismissClose;
+  $('discardBeforeClose').onclick = () => {
+    const { tab, windowClose } = dismissClose();
+    removeTab(tab);
+    if (windowClose) requestClose();
+  };
+  $('saveBeforeClose').onclick = () => {
+    const { tab, windowClose } = dismissClose();
+    saveCurrent(() => {
+      if (tab.modified) return;
+      if (windowClose) requestClose();
+      else removeTab(tab);
+    });
+  };
+
+  editor.addEventListener('beforeinput', e => {
+    if (e.inputType === 'historyUndo' || e.inputType === 'historyRedo') {
+      e.preventDefault();
+      historyStep(e.inputType === 'historyUndo' ? -1 : 1);
     }
-    updateStats();
+  });
+  editor.addEventListener('compositionstart', () => { composing = true; });
+  editor.addEventListener('compositionend', e => { composing = false; handleInput(e); });
+  function handleInput(e) {
+    if (composing || e.isComposing) return;
+    if (e.inputType === 'insertParagraph' && currentTab().kind === 'document') {
+      // Browsers clone custom attributes when splitting a paragraph. Only the
+      // original paragraph should still point at a block in the source DOCX.
+      const selection = window.getSelection();
+      const focus = selection && selection.focusNode;
+      const element = focus && (focus.nodeType === 3 ? focus.parentElement : focus);
+      const block = element && element.closest('[data-oaiof-block]');
+      if (block && block.previousElementSibling &&
+          block.dataset.oaiofBlock === block.previousElementSibling.dataset.oaiofBlock) {
+        block.removeAttribute('data-oaiof-block');
+      }
+    }
+    const cell = e.target.closest('td,th');
+    if (currentTab().kind === 'sheet' && cell) {
+      if (!(e.inputType || '').startsWith('format')) editedCell(cell);
+      selectCell(cell);
+    }
+    recordEdit(/^(insertText|deleteContentBackward|deleteContentForward)$/.test(e.inputType) ?
+      e.inputType : '', e.target);
+  }
+  editor.addEventListener('input', handleInput);
+  editor.addEventListener('keydown', e => {
+    if (e.isComposing || composing || e.key !== 'Enter' || currentTab().kind !== 'sheet') return;
+    e.preventDefault();
+    const cell = e.target.closest('td,th');
+    if (!cell) return;
+    const nextRow = cell.closest('table').rows[cell.parentElement.rowIndex + (e.shiftKey ? -1 : 1)];
+    if (nextRow && nextRow.cells[cell.cellIndex]) nextRow.cells[cell.cellIndex].focus();
   });
 
+  function focusEditor() {
+    if (!sections.length) editor.focus();
+    else if (activeCell) activeCell.focus();
+    else if (!editor.contains(document.activeElement)) {
+      const section = sections[currentTab().section];
+      const sel = window.getSelection();
+      const node = sel && sel.anchorNode;
+      const anchor = node && (node.nodeType === 3 ? node.parentElement : node);
+      const host = anchor && section.contains(anchor) && anchor.closest('[contenteditable="true"]');
+      const target = host || (section.matches('[contenteditable="true"]') ? section : section.querySelector('[contenteditable="true"]'));
+      if (target) target.focus();
+    }
+  }
+
   function exec(cmd, val = null) {
-    editor.focus();
+    if (currentTab().kind === 'sheet' && activeCell && cmd !== 'insertText') {
+      const rules = {
+        bold: ['font-weight', 'bold'], italic: ['font-style', 'italic'],
+        underline: ['text-decoration', 'underline'], foreColor: ['color', val], hiliteColor: ['background-color', val]
+      };
+      const styles = (activeCell.getAttribute('style') || '').split(';').filter(Boolean);
+      if (cmd === 'removeFormat') activeCell.removeAttribute('style');
+      else if (rules[cmd]) {
+        const [prop, value] = rules[cmd];
+        const next = styles.filter(rule => rule.split(':')[0].trim().toLowerCase() !== prop);
+        if (val || next.length === styles.length) next.push(prop + ':' + value);
+        activeCell.setAttribute('style', next.join(';'));
+      }
+      recordEdit();
+      return;
+    }
+    focusEditor();
     document.execCommand(cmd, false, val);
-    const cur = currentTab();
-    if (cur) cur.modified = true;
-    renderTabs();
-    updateStats();
+    recordEdit();
   }
 
   function applyInlineStyle(prop, value) {
-    editor.focus();
+    focusEditor();
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0) return;
     const range = sel.getRangeAt(0);
-    if (range.collapsed) return;
+    if (range.collapsed || !editor.contains(range.commonAncestorContainer)) return;
     const span = document.createElement('span');
     span.style[prop] = value;
     try {
@@ -443,15 +1140,15 @@
       nr.selectNodeContents(span);
       sel.addRange(nr);
     } catch (e) {}
-    const cur = currentTab();
-    if (cur) cur.modified = true;
-    renderTabs();
+    recordEdit();
   }
 
   document.getElementById('btnNew').onclick = () => newTab();
+  $('btnNewWorkbook').onclick = () => newTab('工作簿 ' + (untitledSeq + 1), '', makeSheet('Sheet1'));
+  $('btnNewSlides').onclick = () => newTab('演示文稿 ' + (untitledSeq + 1), '', makeSlide(1));
   btnTabAdd.onclick = () => newTab();
-  document.getElementById('btnUndo').onclick = () => exec('undo');
-  document.getElementById('btnRedo').onclick = () => exec('redo');
+  $('btnUndo').onclick = () => historyStep(-1);
+  $('btnRedo').onclick = () => historyStep(1);
   document.getElementById('btnBold').onclick = () => exec('bold');
   document.getElementById('btnItalic').onclick = () => exec('italic');
   document.getElementById('btnUnder').onclick = () => exec('underline');
@@ -488,7 +1185,7 @@
   zoomRange.oninput = (e) => {
     const v = e.target.value;
     zoomLabel.textContent = v + '%';
-    editor.style.transform = `scale(${v / 100})`;
+    fitSlide();
   };
 
   // File actions via native bridge
@@ -507,40 +1204,129 @@
     e.target.value = '';
   };
 
-  function requestSave(isSaveAs, forcedExt) {
-    const cur = currentTab();
-    if (!cur) return;
+  // A save belongs to the tab and revision that issued it, even when the
+  // native picker finishes after the user has switched tabs or edited again.
+  function requestSave(isSaveAs, forcedExt, exportCopy = false, afterSave = null) {
+    const tab = currentTab();
     syncActiveTabContent();
-    if (hasNativeHost()) {
-      postToHost({
-        action: 'saveFile',
-        reqId: nextReqId(),
-        path: cur.path || '',
-        title: cur.title,
-        html: cur.html,
-        isSaveAs: Boolean(isSaveAs),
-        forcedExt: forcedExt || ''
-      });
-    } else {
-      const blob = new Blob([cur.html], { type: 'text/html;charset=utf-8' });
+    tab.lastType = '';
+    if (!hasNativeHost()) {
+      const blob = new Blob([documentHtml()], { type: 'text/html;charset=utf-8' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = (cur.title || 'document') + (forcedExt || '.html');
+      a.download = (tab.title || 'document').replace(/\.[^.]+$/, '') + '.html';
       a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      showToast('浏览器预览仅下载 HTML 副本。');
+      return;
     }
+    if (!exportCopy && tab.saving) {
+      showToast('正在保存此文档，请稍候。');
+      return;
+    }
+    const reqId = nextReqId();
+    if (!exportCopy) tab.saving = reqId;
+    pendingReqs.set(reqId, { tabId: tab.id, revision: tab.revision, html: tab.html, exportCopy, afterSave });
+    const reuseParts = ['.docx', '.pptx', '.xlsx'].includes(forcedExt) && forcedExt === extension(tab.path);
+    postToHost({
+      action: 'saveFile', reqId, path: tab.path, title: tab.title, html: documentHtml(isDelimited(forcedExt), !reuseParts),
+      isSaveAs: Boolean(isSaveAs || exportCopy), forcedExt, exportCopy
+    });
   }
 
-  document.getElementById('btnSave').onclick = () => requestSave(false, '');
-  document.getElementById('btnSaveAs').onclick = () => requestSave(true, '');
-  document.getElementById('btnPdf').onclick = () => {
-    const cur = currentTab();
-    if (!cur) return;
-    syncActiveTabContent();
-    if (hasNativeHost()) {
-      postToHost({ action: 'exportPdf', reqId: nextReqId(), title: cur.title, path: cur.path, html: cur.html });
-    } else {
-      window.print();
+  function finishRequest(reqId) {
+    const req = pendingReqs.get(reqId);
+    if (!req) return null;
+    pendingReqs.delete(reqId);
+    const tab = tabs.find(t => t.id === req.tabId);
+    if (tab && tab.saving === reqId) tab.saving = null;
+    return { req, tab };
+  }
+
+  // The DOCX writer numbers top-level paragraphs, list items and tables in
+  // document order. After a successful structural edit, the next save uses
+  // the new numbering. Undo snapshots must refer to the same surviving blocks.
+  function refreshWordBlocks(tab) {
+    const root = tab === currentTab() ? editor : document.createElement('div');
+    if (root !== editor) root.innerHTML = tab.html;
+    const blocks = [];
+    for (const child of root.childNodes) {
+      if (child.nodeType === 3 && !child.textContent.trim()) continue;
+      if (child.nodeType !== 1) return;
+      if (child.matches('ol,ul')) blocks.push(...child.children);
+      else if (child.matches('p,div,h1,h2,h3,table')) blocks.push(child);
+      else return;
     }
+    if (blocks.every((b, index) => Number(b.dataset.oaiofBlock) === index + 1)) return;
+    const remap = new Map();
+    blocks.forEach((b, index) => {
+      const id = b.dataset.oaiofBlock;
+      if (id && id !== '0') remap.set(id, index + 1);
+      b.dataset.oaiofBlock = String(index + 1);
+    });
+    const updated = root.innerHTML;
+    for (const entry of tab.history) {
+      if (entry.html === tab.html) entry.html = updated;
+      else if (entry.html.includes('data-oaiof-block=')) {
+        const previous = document.createElement('div');
+        previous.innerHTML = entry.html;
+        for (const block of previous.querySelectorAll('[data-oaiof-block]')) {
+          const id = remap.get(block.dataset.oaiofBlock);
+          if (id) block.dataset.oaiofBlock = String(id);
+          else block.removeAttribute('data-oaiof-block');
+        }
+        entry.html = previous.innerHTML;
+      }
+    }
+    tab.savedHtml = tab.html = updated;
+  }
+
+  function onFileSaved(reqId, path, title, ok, err) {
+    const result = finishRequest(reqId);
+    if (!result) return;
+    const { req, tab } = result;
+    if (!ok) {
+      showToast('保存失败: ' + (err || '未知错误'));
+      return;
+    }
+    if (req.exportCopy) {
+      showToast('已导出副本: ' + (title || path));
+      return;
+    }
+    if (!tab) { releaseSource(path); return; }
+    if (tab === currentTab()) syncActiveTabContent();
+    const oldPath = tab.path;
+    tab.path = path || tab.path;
+    if (oldPath !== tab.path) releaseSource(oldPath);
+    tab.title = title || tab.title;
+    tab.savedHtml = req.html;
+    tab.modified = req.revision !== tab.revision && tab.html !== req.html;
+    if (!tab.modified && tab.kind === 'document' && extension(tab.path) === '.docx') refreshWordBlocks(tab);
+    if (tab === currentTab()) updateNotice(tab);
+    renderTabs();
+    storeDrafts();
+    showToast('已保存: ' + tab.title + (tab.modified ? '，仍有新更改' : ''));
+    if (!tab.modified && req.afterSave) req.afterSave();
+  }
+
+  function saveCurrent(afterSave = null) {
+    const tab = currentTab();
+    if (sourceOnly.has(extension(tab.path)) || (isDelimited(extension(tab.path)) && sections.length > 1)) {
+      showConversion(false, afterSave);
+      return;
+    }
+    requestSave(!tab.path, defaultExt(tab), false, afterSave);
+  }
+
+  $('btnSave').onclick = () => saveCurrent();
+  $('btnSaveAs').onclick = () => showConversion(false);
+  $('btnPdf').onclick = () => {
+    const tab = currentTab();
+    syncActiveTabContent();
+    if (!hasNativeHost()) { window.print(); return; }
+    if (mobile && tab.media.length) showToast('系统打印不保留视频附件，请保留原文件。');
+    postToHost({ action: 'exportPdf', reqId: nextReqId(), title: tab.title, path: tab.path,
+      hasMedia: tab.media.length > 0, html: documentHtml() });
   };
 
   // Modals: Find & Replace
@@ -572,104 +1358,141 @@
     const nodes = [];
     while (walker.nextNode()) nodes.push(walker.currentNode);
     nodes.forEach(n => {
-      if (n.nodeValue.includes(q)) {
+      if (n.nodeValue.includes(q) && !n.parentElement.closest('figure[data-oaiof-media]')) {
         const parts = n.nodeValue.split(q);
         count += parts.length - 1;
         n.nodeValue = parts.join(r);
+        const cell = n.parentElement.closest('td,th');
+        if (cell && currentTab().kind === 'sheet') editedCell(cell);
       }
     });
     if (count > 0) {
-      const cur = currentTab();
-      if (cur) cur.modified = true;
-      renderTabs();
-      updateStats();
+      if (activeCell) selectCell(activeCell);
+      recordEdit();
     }
     showToast(`共替换 ${count} 处`);
   };
 
-  // Modals: Convert
-  const convertModal = document.getElementById('convertModal');
-  document.getElementById('btnConvert').onclick = () => convertModal.classList.add('open');
-  document.getElementById('closeConvertModal').onclick = () => convertModal.classList.remove('open');
-  document.getElementById('doConvertCurrent').onclick = () => {
-    const ext = document.getElementById('convTargetExt').value;
-    convertModal.classList.remove('open');
-    if (ext === '.pdf') {
-      document.getElementById('btnPdf').click();
-    } else {
-      requestSave(true, ext);
+  const convertModal = $('convertModal');
+  const convTarget = $('convTargetExt');
+  const isDelimited = ext => ext === '.csv' || ext === '.tsv';
+  let conversion = null;
+  function showConversion(exportCopy, afterSave = null) {
+    if (!hasNativeHost()) { requestSave(true, '.html', true); return; }
+    const tab = currentTab();
+    conversion = { tabId: tab.id, exportCopy, afterSave };
+    $('convertTitle').textContent = exportCopy ? '格式转换' : '另存为';
+    $('doConvertDiskFile').hidden = !exportCopy || mobile;
+    convTarget.innerHTML = '';
+    const outputs = mobile ? nativeOutputs : { ...nativeOutputs, ...officeOutputs };
+    for (const [ext, name] of Object.entries(outputs)) {
+      convTarget.add(new Option(name + ' (' + ext + ')' + (ext in officeOutputs ? ' · LibreOffice' : ''), ext));
     }
+    convTarget.value = isDelimited(defaultExt(tab)) && sections.length > 1 ? '.xlsx' : defaultExt(tab);
+    convTarget.onchange();
+    convertModal.classList.add('open');
+    convTarget.focus();
+  }
+  convTarget.onchange = () => {
+    const ext = convTarget.value;
+    const targetKind = ['.xlsx', '.csv', '.tsv', '.xls', '.ods', '.fods'].includes(ext) ? 'sheet' :
+      ['.pptx', '.ppt', '.odp', '.fodp'].includes(ext) ? 'slide' : 'document';
+    const sourceKind = currentTab().kind === 'page' ? 'document' : currentTab().kind;
+    // A workbook cannot continue editing a single-sheet text export as if it
+    // still held all of the original sheets. Keep the full working document.
+    const mediaCopy = currentTab().media.length && ext !== extension(currentTab().path);
+    const copy = conversion.exportCopy || ext === '.pdf' || targetKind !== sourceKind || mediaCopy ||
+                 (isDelimited(ext) && sections.length > 1);
+    conversion.copy = copy;
+    $('doConvertCurrent').textContent = copy ? '导出副本' : '另存为';
+    let hint = copy ? '导出副本后，当前文档与未保存状态保持不变。' : '成功后将编辑新文件。';
+    if (isDelimited(ext)) {
+      hint += '分隔文本仅保存当前工作表的值，格式、公式及图片可能丢失。';
+    } else if (ext === '.pdf') {
+      hint += '导出后页面布局、字体和图片可能变化。';
+    } else if (ext !== defaultExt(currentTab()) || currentTab().kind !== 'document' ||
+               sourceOnly.has(extension(currentTab().path))) {
+      hint += '转换可能丢失宏、公式、图形或原始排版，建议保留原件。';
+    }
+    if (ext in officeOutputs) hint += '需安装 LibreOffice。';
+    if (mediaCopy) hint += '转换可能丢失原始嵌入对象，媒体面板中的内容请以原文件为准。';
+    $('conversionNotice').textContent = hint;
   };
-  document.getElementById('doConvertDiskFile').onclick = () => {
-    const ext = document.getElementById('convTargetExt').value;
+  $('btnConvert').onclick = () => showConversion(true);
+  $('closeConvertModal').onclick = () => {
     convertModal.classList.remove('open');
-    if (hasNativeHost()) {
-      postToHost({ action: 'convertDialog', reqId: nextReqId(), targetExt: ext });
-    } else {
-      showToast('浏览器预览模式请先打开文件后再转换');
-    }
+    conversion = null;
+  };
+  $('doConvertCurrent').onclick = () => {
+    const ext = convTarget.value;
+    const request = conversion;
+    $('closeConvertModal').click();
+    if (!request || request.tabId !== currentTab().id) return;
+    if (ext === '.pdf') $('btnPdf').click();
+    else requestSave(true, ext, request.copy, request.afterSave);
+  };
+  $('doConvertDiskFile').onclick = () => {
+    const ext = convTarget.value;
+    $('closeConvertModal').click();
+    postToHost({ action: 'convertDialog', reqId: nextReqId(), targetExt: ext });
   };
 
-  // Keyboard shortcuts
-  document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-      e.preventDefault(); requestSave(e.shiftKey, '');
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
-      e.preventDefault(); document.getElementById('btnFind').click();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
-      e.preventDefault(); document.getElementById('btnOpen').click();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+  document.addEventListener('keydown', e => {
+    if (e.isComposing || composing) return;
+    if (e.key === 'Escape') {
+      dismissClose();
+      $('closeConvertModal').click();
+      findModal.classList.remove('open');
+      return;
+    }
+    if (document.querySelector('.modal-backdrop.open') || !(e.ctrlKey || e.metaKey)) return;
+    const key = e.key.toLowerCase();
+    if (key === 's') {
+      e.preventDefault();
+      if (e.shiftKey) showConversion(false);
+      else saveCurrent();
+    } else if (key === 'f') {
+      e.preventDefault(); $('btnFind').click();
+    } else if (key === 'o') {
+      e.preventDefault(); $('btnOpen').click();
+    } else if (key === 'n') {
       e.preventDefault(); newTab();
+    } else if (key === 'w') {
+      e.preventDefault(); closeTab(activeId);
+    } else if (key === 'z' || key === 'y') {
+      e.preventDefault(); historyStep(key === 'y' || e.shiftKey ? 1 : -1);
     }
   });
 
-  // Expose host callbacks
   window.oaiofHost = {
     openDocument(path, title, html) {
+      syncActiveTabContent();
+      const existing = path && tabs.find(t => t.path === path);
+      if (existing) { selectTab(existing.id); return; }
       const cur = currentTab();
-      const canReuse = cur && !cur.path && !cur.modified && (editor.innerText || '').trim() === '';
-      if (canReuse) {
-        cur.path = path || '';
-        cur.title = title || cur.title;
-        cur.html = html || '<p><br></p>';
-        cur.modified = false;
-        editor.innerHTML = cur.html;
-        renderTabs();
-        updateStats();
-        document.getElementById('canvasScroll').scrollTop = 0;
-      } else {
-        newTab(title, path, html);
-        document.getElementById('canvasScroll').scrollTop = 0;
+      if (cur && !cur.path && !cur.modified && cur.kind === 'document' &&
+          !editor.textContent.trim() && !editor.querySelector('img,table')) {
+        tabs.splice(tabs.indexOf(cur), 1);
       }
+      newTab(title, path, html);
     },
-    onFileSaved(reqId, path, title, ok, err) {
-      if (ok) {
-        const cur = currentTab();
-        if (cur) {
-          if (path) cur.path = path;
-          if (title) cur.title = title;
-          cur.modified = false;
-          renderTabs();
-        }
-        showToast('已保存: ' + (title || path));
-      } else {
-        showToast('保存失败: ' + (err || '未知错误'));
-      }
-    },
+    requestClose, onFileSaved, showError: showToast,
+    onSaveCancelled(reqId) { finishRequest(reqId); },
     onExportDone(reqId, ok, msg) {
+      finishRequest(reqId);
       showToast(ok ? ('导出成功: ' + msg) : ('导出失败: ' + msg));
     },
-    getCurrentHtml() {
-      syncActiveTabContent();
-      const cur = currentTab();
-      return cur ? cur.html : editor.innerHTML;
-    },
+    getCurrentHtml() { syncActiveTabContent(); return documentHtml(); },
     setPlatformLabel(label) {
       statusPlatform.textContent = label || 'oaiof';
+      ios = /ios|iphone|ipad/i.test(label);
+      mobile = Boolean(window.oaiofAndroid || ios || /android/i.test(label));
+      renderTabs();
     }
   };
 
   newTab();
+  setupDrafts();
   if (hasNativeHost()) {
     postToHost({ action: 'ready' });
   }

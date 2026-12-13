@@ -34,6 +34,16 @@ public:
     bool open_bytes(const std::vector<uint8_t>& bytes, std::string* error = nullptr);
 
     bool has_entry(const std::string& path_utf8) const;
+    size_t entry_size(const std::string& path) const {
+        auto it = entries_.find(path);
+        return it == entries_.end() ? 0 : it->second.uncomp_size;
+    }
+    std::vector<std::string> entry_names() const {
+        std::vector<std::string> names;
+        names.reserve(entries_.size());
+        for (const auto& entry : entries_) names.push_back(entry.first);
+        return names;
+    }
     bool read_entry(const std::string& path_utf8, std::string& out, std::string* error = nullptr) const;
 
 private:
@@ -50,6 +60,7 @@ private:
 };
 
 // Pure C++ RFC 1951 Deflate decompression
-bool inflate_raw(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, std::string* error = nullptr);
+bool inflate_raw(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out,
+                 std::string* error = nullptr, size_t limit = 128u * 1024 * 1024);
 
 } // namespace oaiof

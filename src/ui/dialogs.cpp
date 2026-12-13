@@ -4,6 +4,8 @@
 #include <commdlg.h>
 #include <richedit.h>
 #include <cwctype>
+#include <filesystem>
+#include <iterator>
 #include <vector>
 
 #include "core/document_model.hpp"
@@ -49,7 +51,77 @@ std::wstring replace_extension(const std::wstring& path, const std::wstring& ext
     return path.substr(0, dot) + ext;
 }
 
+bool same_path(const std::wstring& a, const std::wstring& b) {
+    std::error_code ec;
+    return !a.empty() && (equals_ignore_case(a, b) || std::filesystem::equivalent(a, b, ec));
+}
+
+std::wstring suggested_conversion(const std::wstring& path, const std::wstring& ext) {
+    return replace_extension(path, lowercase_ext(path) == ext ? L" - 副本" + ext : ext);
+}
+
 } // namespace
+
+bool classic_can_update(const std::wstring& path) {
+    const auto ext = lowercase_ext(path);
+    return ext == L".docx" || ext == L".rtf" || ext == L".txt" || ext == L".md" ||
+           ext == L".markdown" || ext == L".html" || ext == L".htm";
+}
+
+bool save_classic_document(const ActiveDocumentInfo& active, const std::wstring& destination, std::string& error) {
+    const auto target = lowercase_ext(destination);
+    const auto from = lowercase_ext(active.path);
+    const bool same = same_path(active.path, destination);
+    if (same && !classic_can_update(active.path)) {
+        error = "经典编辑器仅导入该文件的内容。请另存副本以保留原始结构。";
+        return false;
+    }
+    if (active.cached_model && !active.edited_since_load && !active.path.empty()) {
+        if (same && GetFileAttributesW(active.path.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+        if (target == from || is_office_grid_or_deck(wide_to_utf8(active.path)))
+            return convert_file(active.path, destination, &error);
+    }
+    if (target == L".rtf" && (!active.cached_model || active.edited_since_load)) {
+        std::string bytes;
+        if (!stream_out_rtf_from_richedit(active.editor_hwnd, bytes)) {
+            error = "无法读取编辑器中的 RTF 内容。原文件已保留。";
+            return false;
+        }
+        return write_bytes_atomically(wide_to_utf8(destination), bytes, &error);
+    }
+    if (active.cached_model && !active.edited_since_load)
+        return save_model_to_file(*active.cached_model, destination, active.editor_hwnd, &error);
+
+    auto model = extract_model_from_richedit(active.editor_hwnd);
+    model.source_path = wide_to_utf8(active.path);
+    if (target == L".docx" && from == L".docx") {
+        // RichEdit exposes objects and tables as text in this extraction path.
+        // Reject ambiguous edits instead of deleting them from the Word package.
+        if (active.cached_model && (active.cached_model->image_count() || active.cached_model->table_count())) {
+            error = "此 Word 文档含图片或表格。请使用 WebView 编辑，或另存为 RTF 副本。";
+            return false;
+        }
+        // RichEdit has no HTML block IDs. For appended paragraphs, preserve
+        // the existing IDs only if the preceding text still matches.
+        if (active.cached_model && model.blocks.size() > active.cached_model->blocks.size()) {
+            auto text = [](const Paragraph& p) {
+                std::wstring result;
+                for (const auto& run : p.runs) result += run.text;
+                return result;
+            };
+            for (size_t i = 0; i < active.cached_model->blocks.size(); ++i) {
+                const auto& old = active.cached_model->blocks[i];
+                if (text(old.paragraph) != text(model.blocks[i].paragraph)) {
+                    error = "无法对应原 Word 段落。请另存为 RTF 副本。";
+                    return false;
+                }
+                model.blocks[i].source_block = old.source_block;
+            }
+        }
+        if (!attach_docx_source(model.source_path, model, &error)) return false;
+    }
+    return save_model_to_file(model, destination, active.editor_hwnd, &error);
+}
 
 // ---------------------------------------------------------------------------
 // FindReplaceDialog
@@ -295,7 +367,10 @@ struct ConvertDlgState {
     HWND dst_browse = nullptr;
     bool closed = false;
 
-    static constexpr const wchar_t* kExts[] = {L".docx", L".pdf", L".rtf", L".html", L".md", L".txt"};
+    static constexpr const wchar_t* kExts[] = {
+        L".docx", L".pdf", L".rtf", L".html", L".md", L".txt", L".xlsx", L".pptx", L".csv", L".tsv",
+        L".doc", L".xls", L".ppt", L".odt", L".ods", L".odp", L".fodt", L".fods", L".fodp"
+    };
     static constexpr const wchar_t* kLabels[] = {
         L"Word 文档 (.docx)",
         L"PDF 文档 (.pdf)",
@@ -303,11 +378,25 @@ struct ConvertDlgState {
         L"网页文件 (.html)",
         L"Markdown 文档 (.md)",
         L"纯文本 (.txt)",
+        L"Excel 工作簿 (.xlsx)",
+        L"PowerPoint 演示文稿 (.pptx)",
+        L"逗号分隔值 (.csv)",
+        L"制表符分隔值 (.tsv)",
+        L"Word 97-2003 (.doc) · LibreOffice",
+        L"Excel 97-2003 (.xls) · LibreOffice",
+        L"PowerPoint (.ppt) · LibreOffice",
+        L"OpenDocument (.odt) · LibreOffice",
+        L"OpenDocument (.ods) · LibreOffice",
+        L"OpenDocument (.odp) · LibreOffice",
+        L"XML (.fodt) · LibreOffice",
+        L"XML (.fods) · LibreOffice",
+        L"XML (.fodp) · LibreOffice",
     };
+    static_assert(std::size(kExts) == std::size(kLabels));
 
     std::wstring selected_ext() const {
         int idx = static_cast<int>(SendMessageW(fmt_combo, CB_GETCURSEL, 0, 0));
-        if (idx < 0 || idx >= 6) return L".pdf";
+        if (idx < 0 || idx >= static_cast<int>(std::size(kExts))) return L".pdf";
         return kExts[idx];
     }
 
@@ -320,7 +409,7 @@ struct ConvertDlgState {
         if (use_cur) {
             if (!active.path.empty()) {
                 SetWindowTextW(src_edit, active.path.c_str());
-                SetWindowTextW(dst_edit, replace_extension(active.path, ext).c_str());
+                SetWindowTextW(dst_edit, suggested_conversion(active.path, ext).c_str());
             } else {
                 SetWindowTextW(src_edit, (L"[当前标签页] " + active.title).c_str());
                 wchar_t desktop[MAX_PATH]{};
@@ -342,13 +431,13 @@ struct ConvertDlgState {
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = hwnd;
-        ofn.lpstrFilter = L"支持文档 (*.docx;*.rtf;*.html;*.htm;*.md;*.txt)\0*.docx;*.rtf;*.html;*.htm;*.md;*.txt\0所有文件 (*.*)\0*.*\0";
+        ofn.lpstrFilter = kClassicOpenFilter;
         ofn.lpstrFile = buf;
         ofn.nMaxFile = MAX_PATH;
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if (GetOpenFileNameW(&ofn)) {
             SetWindowTextW(src_edit, buf);
-            SetWindowTextW(dst_edit, replace_extension(buf, selected_ext()).c_str());
+            SetWindowTextW(dst_edit, suggested_conversion(buf, selected_ext()).c_str());
         }
     }
 
@@ -365,7 +454,7 @@ struct ConvertDlgState {
         ofn.lpstrFilter = L"所有文件 (*.*)\0*.*\0";
         ofn.lpstrFile = buf;
         ofn.nMaxFile = MAX_PATH;
-        ofn.Flags = OFN_OVERWRITEPROMPT;
+        ofn.Flags = OFN_NOCHANGEDIR;
         if (GetSaveFileNameW(&ofn)) {
             std::wstring out = buf;
             if (lowercase_ext(out).empty()) out += ext;
@@ -381,6 +470,14 @@ struct ConvertDlgState {
         }
 
         bool use_cur = SendMessageW(radio_cur, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (lowercase_ext(dst).empty()) dst += selected_ext();
+        if (same_path(use_cur ? active.path : get_window_text_str(src_edit), dst)) {
+            MessageBoxW(hwnd, L"请为转换结果选择与源文件不同的路径。", L"保留原件", MB_ICONWARNING);
+            return;
+        }
+        if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            MessageBoxW(hwnd, (L"确定替换现有文件？\n" + dst).c_str(), L"确认覆盖",
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) return;
         std::string err;
         bool ok = false;
         if (use_cur) {
@@ -388,10 +485,7 @@ struct ConvertDlgState {
                 MessageBoxW(hwnd, L"当前没有可转换的编辑标签页。", L"错误", MB_ICONERROR);
                 return;
             }
-            DocumentModel model = (active.cached_model && !active.edited_since_load)
-                ? *active.cached_model
-                : extract_model_from_richedit(active.editor_hwnd);
-            ok = save_model_to_file(model, dst, active.editor_hwnd, &err);
+            ok = save_classic_document(active, dst, err);
         } else {
             std::wstring src = get_window_text_str(src_edit);
             if (src.empty()) {
@@ -442,8 +536,8 @@ LRESULT CALLBACK convert_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HWND l2 = CreateWindowExW(0, L"STATIC", L"目标格式:", WS_CHILD | WS_VISIBLE, 18, 92, 72, 22, hwnd, nullptr, hi, nullptr);
         st->fmt_combo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
                                         94, 89, 220, 160, hwnd, reinterpret_cast<HMENU>(IDC_CONV_FMT_COMBO), hi, nullptr);
-        for (int i = 0; i < 6; ++i) {
-            SendMessageW(st->fmt_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(ConvertDlgState::kLabels[i]));
+        for (auto label : ConvertDlgState::kLabels) {
+            SendMessageW(st->fmt_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
         }
         SendMessageW(st->fmt_combo, CB_SETCURSEL, 1, 0); // Default PDF
 

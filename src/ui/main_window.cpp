@@ -6,6 +6,9 @@
 #include <uxtheme.h>
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <set>
 
 #include "io/converter.hpp"
@@ -649,7 +652,15 @@ bool MainWindow::open_path(const std::wstring& path) {
     }
 
     TabState& target = tabs_[static_cast<size_t>(idx)];
-    load_model_into_richedit(target.editor, model);
+    bool loaded = false;
+    if (lowercase_ext(path) == L".rtf") {
+        // Load the original stream so RichEdit can retain its native features.
+        // The portable model above is still used for conversions and statistics.
+        std::ifstream input(std::filesystem::path(path), std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        loaded = !bytes.empty() && load_rtf_into_richedit(target.editor, bytes);
+    }
+    if (!loaded) load_model_into_richedit(target.editor, model);
     SendMessageW(target.editor, EM_SETMODIFY, FALSE, 0);
     target.file_path = path;
     target.modified = false;
@@ -664,41 +675,19 @@ bool MainWindow::open_path(const std::wstring& path) {
 bool MainWindow::save_tab_to(int index, const std::wstring& path) {
     if (index < 0 || index >= static_cast<int>(tabs_.size())) return false;
     TabState& st = tabs_[static_cast<size_t>(index)];
-    std::wstring ext = lowercase_ext(path);
     std::string err;
-
-    if (ext == L".rtf" && (!st.has_cached_model || st.edited_since_load)) {
-        std::string rtf;
-        if (stream_out_rtf_from_richedit(st.editor, rtf)) {
-            HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
-                DWORD w = 0;
-                BOOL ok = WriteFile(h, rtf.data(), static_cast<DWORD>(rtf.size()), &w, nullptr);
-                CloseHandle(h);
-                if (ok && w == static_cast<DWORD>(rtf.size())) {
-                    st.file_path = path;
-                    st.modified = false;
-                    SendMessageW(st.editor, EM_SETMODIFY, FALSE, 0);
-                    update_tab_label(index);
-                    sync_ui_from_current_tab();
-                    return true;
-                }
-            }
-        }
-    }
-
-    DocumentModel model = (st.has_cached_model && !st.edited_since_load)
-        ? st.cached_model
-        : extract_model_from_richedit(st.editor);
-    if (!save_model_to_file(model, path, st.editor, &err)) {
+    const ActiveDocumentInfo active{st.editor, st.title(), st.file_path,
+                                    st.has_cached_model ? &st.cached_model : nullptr,
+                                    st.edited_since_load};
+    if (!save_classic_document(active, path, err)) {
         MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"保存失败", MB_ICONERROR);
         return false;
     }
-    if (ext != L".pdf") {
+    if (classic_can_update(path)) {
         st.file_path = path;
         st.modified = false;
-        st.cached_model = std::move(model);
-        st.has_cached_model = true;
+        // Rebase subsequent edits on the actual saved package and its new IDs.
+        st.has_cached_model = load_file_to_model(path, st.cached_model, &err);
         st.edited_since_load = false;
         SendMessageW(st.editor, EM_SETMODIFY, FALSE, 0);
         update_tab_label(index);
@@ -710,7 +699,7 @@ bool MainWindow::save_tab_to(int index, const std::wstring& path) {
 bool MainWindow::save_current() {
     int idx = current_tab_index();
     if (idx < 0) return false;
-    if (tabs_[static_cast<size_t>(idx)].file_path.empty()) {
+    if (!classic_can_update(tabs_[static_cast<size_t>(idx)].file_path)) {
         return save_current_as();
     }
     return save_tab_to(idx, tabs_[static_cast<size_t>(idx)].file_path);
@@ -722,7 +711,8 @@ bool MainWindow::save_current_as() {
     const auto& st = tabs_[static_cast<size_t>(idx)];
 
     wchar_t buf[MAX_PATH]{};
-    std::wstring suggested = st.file_path.empty() ? (st.title() + L".docx") : st.file_path;
+    std::wstring suggested = st.file_path.empty() ? st.title() : replace_ext(st.file_path, L"");
+    if (!st.file_path.empty() && !classic_can_update(st.file_path)) suggested += L" - 副本";
     wcsncpy_s(buf, suggested.c_str(), _TRUNCATE);
 
     OPENFILENAMEW ofn{};
@@ -733,20 +723,27 @@ bool MainWindow::save_current_as() {
         L"RTF 富文本 (*.rtf)\0*.rtf\0"
         L"Markdown 文档 (*.md)\0*.md\0"
         L"网页文件 (*.html)\0*.html\0"
-        L"纯文本 (*.txt)\0*.txt\0"
-        L"PDF 文档 (*.pdf)\0*.pdf\0";
+        L"纯文本 (*.txt)\0*.txt\0";
+    static constexpr const wchar_t* kExts[] = {L".docx", L".rtf", L".md", L".html", L".txt"};
     ofn.nFilterIndex = 1;
+    for (DWORD i = 0; i < std::size(kExts); ++i) {
+        if (lowercase_ext(st.file_path) == kExts[i]) ofn.nFilterIndex = i + 1;
+    }
+    ofn.lpstrDefExt = kExts[ofn.nFilterIndex - 1] + 1;
     ofn.lpstrFile = buf;
     ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_OVERWRITEPROMPT;
+    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
 
     if (!GetSaveFileNameW(&ofn)) return false;
 
     std::wstring out = buf;
     if (lowercase_ext(out).empty()) {
-        static const wchar_t* kExts[] = {L".docx", L".rtf", L".md", L".html", L".txt", L".pdf"};
-        DWORD fi = ofn.nFilterIndex >= 1 && ofn.nFilterIndex <= 6 ? ofn.nFilterIndex - 1 : 0;
+        DWORD fi = ofn.nFilterIndex >= 1 && ofn.nFilterIndex <= std::size(kExts) ? ofn.nFilterIndex - 1 : 0;
         out += kExts[fi];
+    }
+    if (!classic_can_update(out)) {
+        MessageBoxW(hwnd_, L"请选择可编辑的文档格式。导出其他格式请使用“格式转换”。", L"另存为", MB_ICONINFORMATION);
+        return false;
     }
     return save_tab_to(idx, out);
 }
@@ -759,7 +756,7 @@ bool MainWindow::export_pdf_current() {
     wchar_t buf[MAX_PATH]{};
     std::wstring suggested = st.file_path.empty()
         ? (st.title() + L".pdf")
-        : replace_ext(st.file_path, L".pdf");
+        : replace_ext(st.file_path, lowercase_ext(st.file_path) == L".pdf" ? L" - 副本.pdf" : L".pdf");
     wcsncpy_s(buf, suggested.c_str(), _TRUNCATE);
 
     OPENFILENAMEW ofn{};
@@ -768,7 +765,8 @@ bool MainWindow::export_pdf_current() {
     ofn.lpstrFilter = L"PDF 文档 (*.pdf)\0*.pdf\0";
     ofn.lpstrFile = buf;
     ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_OVERWRITEPROMPT;
+    ofn.lpstrDefExt = L"pdf";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
 
     if (!GetSaveFileNameW(&ofn)) return false;
     std::wstring out = buf;
@@ -794,7 +792,7 @@ bool MainWindow::confirm_save_tab(int index) {
     int ans = MessageBoxW(hwnd_, msg.c_str(), L"未保存的更改", MB_YESNOCANCEL | MB_ICONQUESTION);
     if (ans == IDCANCEL) return false;
     if (ans == IDYES) {
-        return save_current();
+        return save_current() && !tabs_[static_cast<size_t>(index)].modified;
     }
     return true;
 }
@@ -836,6 +834,8 @@ void MainWindow::update_status_bar() {
     if (!st || !st->editor) return;
 
     std::wstring path_text = st->file_path.empty() ? (L"新建文档 (" + st->title() + L")") : st->file_path;
+    if (!st->file_path.empty() && !classic_can_update(st->file_path))
+        path_text = L"内容预览 · 编辑后请另存副本    " + path_text;
     SendMessageW(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(path_text.c_str()));
 
     CHARRANGE cr{};
@@ -1109,7 +1109,7 @@ void MainWindow::set_zoom_percent(int percent) {
 // ---------------------------------------------------------------------------
 // Command & Notification Routing
 // ---------------------------------------------------------------------------
-void MainWindow::on_command(int id, int code, HWND) {
+void MainWindow::on_command(int id, int code, HWND ctrl) {
     if (syncing_toolbar_) return;
 
     switch (id) {
@@ -1245,14 +1245,15 @@ void MainWindow::on_command(int id, int code, HWND) {
 
     // RichEdit EN_CHANGE notification
     if (id >= IDC_RICHEDIT_BASE && code == EN_CHANGE) {
-        int idx = current_tab_index();
-        if (idx >= 0) {
-            tabs_[static_cast<size_t>(idx)].edited_since_load = true;
-            if (!tabs_[static_cast<size_t>(idx)].modified) {
-                tabs_[static_cast<size_t>(idx)].modified = true;
-                update_tab_label(idx);
-                SetWindowTextW(hwnd_, (tabs_[static_cast<size_t>(idx)].tab_label() + L" - oaiof (Open AI Office)").c_str());
-            }
+        auto it = std::find_if(tabs_.begin(), tabs_.end(), [ctrl](const TabState& tab) { return tab.editor == ctrl; });
+        if (it == tabs_.end()) return;
+        const int idx = static_cast<int>(it - tabs_.begin());
+        it->edited_since_load = true;
+        if (!it->modified) {
+            it->modified = true;
+            update_tab_label(idx);
+            if (idx == current_tab_index())
+                SetWindowTextW(hwnd_, (it->tab_label() + L" - oaiof (Open AI Office)").c_str());
         }
         update_status_bar();
     }
@@ -1281,12 +1282,10 @@ void MainWindow::show_open_dialog() {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd_;
-    ofn.lpstrFilter =
-        L"支持文档 (*.docx;*.rtf;*.html;*.htm;*.md;*.txt)\0*.docx;*.rtf;*.html;*.htm;*.md;*.txt\0"
-        L"所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFilter = kClassicOpenFilter;
     ofn.lpstrFile = buf;
     ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (GetOpenFileNameW(&ofn)) {
         open_path(buf);
     }
@@ -1330,11 +1329,10 @@ void MainWindow::show_stats_dialog() {
 void MainWindow::show_about_dialog() {
     MessageBoxW(
         hwnd_,
-        L"oaiof (Open AI Office) v0.2.0 (Native C++20 / Win32 Edition)\n\n"
-        L"采用原生 C++20 跨平台架构与开放文档标准实现：\n"
-        L"• 零 Python / 零第三方大型框架依赖，单一可执行文件极速启动\n"
-        L"• 支持多标签富文本编辑、字体/字号/颜色/段落排版\n"
-        L"• 内置纯 C++ OOXML (.docx) / RTF / HTML / Markdown / TXT 读写与 PDF 导出",
+        L"oaiof (Open AI Office) · 经典编辑器\n\n"
+        L"支持 DOCX、RTF、HTML、Markdown、TXT 编辑及 PDF 导出。\n"
+        L"工作簿、演示文稿与 PDF 的内容导入后请另存副本。\n"
+        L"部分旧版格式的转换需要安装 LibreOffice。",
         L"关于 oaiof",
         MB_ICONINFORMATION);
 }

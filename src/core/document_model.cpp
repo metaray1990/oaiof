@@ -144,12 +144,12 @@ void append_rtf_escaped_text(std::ostringstream& oss, const std::wstring& text) 
             uint32_t cp = static_cast<uint32_t>(ch);
             if (cp <= 0xFFFFu) {
                 int16_t signed_u = static_cast<int16_t>(static_cast<uint16_t>(cp));
-                oss << "{\\u" << static_cast<int>(signed_u) << "?}";
+                oss << "\\u" << static_cast<int>(signed_u) << "?";
             } else {
                 uint32_t v = cp - 0x10000u;
                 int16_t hi = static_cast<int16_t>(static_cast<uint16_t>(0xD800u + (v >> 10)));
                 int16_t lo = static_cast<int16_t>(static_cast<uint16_t>(0xDC00u + (v & 0x3FFu)));
-                oss << "{\\u" << static_cast<int>(hi) << "?}{\\u" << static_cast<int>(lo) << "?}";
+                oss << "\\u" << static_cast<int>(hi) << "?\\u" << static_cast<int>(lo) << "?";
             }
         }
     }
@@ -621,6 +621,7 @@ std::string model_to_rtf(const DocumentModel& model) {
                 }
 
                 oss << "\\trowd\\trgaph108";
+                if (row.is_header) oss << "\\trhdr";
                 if (tbl.align == 1) oss << "\\trqc";
                 else if (tbl.align == 2) oss << "\\trqr";
                 else oss << "\\trql";
@@ -664,9 +665,8 @@ std::string model_to_rtf(const DocumentModel& model) {
                 }
                 oss << "\\row\n";
             }
-            if (bi + 1 < model.blocks.size()) {
-                oss << "\\pard\\sa60\\par\n";
-            }
+            // The next paragraph starts with \pard. Emitting \par here would
+            // introduce an extra blank paragraph after each table.
         }
     }
     oss << "}";

@@ -13,10 +13,23 @@ targets:
       - path: ../../src/core/oaiof_c_api.cpp
       - path: ../../src/io/zip_io.cpp
       - path: ../../src/io/converter.cpp
+      - path: ../../src/io/media.cpp
+      - path: ../../src/io/document_io.cpp
+      - path: ../../src/io/office_formats.cpp
+      - path: ../../src/io/pdf.cpp
+      - path: ../../src/io/pdf_font.cpp
+      - path: ../../src/io/pdf_font_data.cpp
+      - path: ../../assets/fonts/OaiofSans.ttf
+        buildPhase: resources
+      - path: ../../assets/fonts/OFL.txt
+        buildPhase: resources
       - path: ../../ui_web/index.html
         buildPhase: resources
+    dependencies:
+      - sdk: PDFKit.framework
     settings:
       base:
+        SWIFT_VERSION: "5.0"
         CLANG_CXX_LANGUAGE_STANDARD: c++20
         CLANG_CXX_LIBRARY: libc++
         SWIFT_OBJC_BRIDGING_HEADER: Oaiof/Oaiof-Bridging-Header.h

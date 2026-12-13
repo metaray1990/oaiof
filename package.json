@@ -1,0 +1,11 @@
+{
+  "name": "oaiof",
+  "version": "0.3.3",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/test_ui.cjs"
+  },
+  "devDependencies": {
+    "jsdom": "26.1.0"
+  }
+}

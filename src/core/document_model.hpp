@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,7 @@ struct DocumentStats {
 };
 
 struct EmbeddedImage {
+    bool operator==(const EmbeddedImage&) const = default;
     std::vector<uint8_t> data;
     std::string format = "png"; // "png" or "jpeg"
     int width_twips = 0;
@@ -33,7 +35,16 @@ struct EmbeddedImage {
     std::wstring alt_text;
 };
 
+// Preview-only attachments are kept separate from editable paragraph content.
+struct EmbeddedMedia {
+    std::string name, mime;
+    std::vector<uint8_t> data;
+    std::string note;
+    std::shared_ptr<const EmbeddedMedia> poster;
+};
+
 struct TextRun {
+    bool operator==(const TextRun&) const = default;
     std::wstring text;
     std::wstring font_family = L"Microsoft YaHei";
     float font_size_pt = 12.0f;
@@ -52,6 +63,7 @@ struct TextRun {
 };
 
 struct Paragraph {
+    bool operator==(const Paragraph&) const = default;
     int heading_level = 0; // 0 = normal, 1..3 = Heading 1..3
     int align = 0;         // 0 = left, 1 = center, 2 = right, 3 = justify
     int list_type = 0;     // 0 = none, 1 = bullet, 2 = numbered
@@ -112,6 +124,8 @@ struct DocBlock {
     Kind kind = Kind::Paragraph;
     Paragraph paragraph;
     Table table;
+    // One-based position in the source Word body, zero for new blocks.
+    size_t source_block = 0;
 
     static DocBlock make_paragraph(Paragraph p = {}) {
         DocBlock b;
@@ -127,8 +141,13 @@ struct DocBlock {
     }
 };
 
+struct DocxSource;
+
 struct DocumentModel {
     std::vector<DocBlock> blocks;
+    std::shared_ptr<const DocxSource> docx_source;
+    std::string source_path;
+    std::vector<EmbeddedMedia> media;
 
     std::wstring plain_text() const;
     DocumentStats compute_stats() const;

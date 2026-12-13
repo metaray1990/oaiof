@@ -18,6 +18,17 @@ bool is_writable_extension(const std::wstring& ext);
 std::string model_to_html_body(const DocumentModel& model);
 std::string model_to_full_html(const DocumentModel& model);
 bool parse_html_string_to_model(const std::string& html_utf8, DocumentModel& out_model);
+bool parse_markdown_string_to_model(const std::string&, DocumentModel&, std::string*);
+bool attach_docx_source(const std::string& source_path, DocumentModel& edited, std::string* error);
+bool load_text_document_utf8(const std::string&, DocumentModel&, std::string*);
+bool save_text_document_utf8(const DocumentModel&, const std::string&, void*, std::string*);
+bool write_portable_pdf(const DocumentModel&, const std::string&, std::string*);
+bool read_pdf(const std::string&, DocumentModel&, std::string*);
+bool load_editable_html(const std::string& path, std::string& html, std::string* error);
+bool save_edited_html(const std::string& html, const std::string& source_path,
+                      const std::string& dst_path, std::string* error);
+bool write_bytes_atomically(const std::string& dst_path, const std::string& data, std::string* error);
+bool is_office_grid_or_deck(const std::string& path);
 
 // Wide-path file operations (convenient on Windows & C++ tests)
 bool load_file_to_model(const std::wstring& path, DocumentModel& out_model, std::string* error = nullptr);

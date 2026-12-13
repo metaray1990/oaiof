@@ -1,68 +1,117 @@
 package com.oaiof.app
 
 import android.annotation.SuppressLint
-import android.app.Activity
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.print.PrintAttributes
-import android.print.PrintManager
 import android.provider.OpenableColumns
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Executors
 
 object NativeBridge {
-    init {
-        System.loadLibrary("oaiof_android")
-    }
-    external fun getEmbeddedUiHtml(): String
-    external fun loadFileToHtml(path: String): String
-    external fun saveHtmlToFile(html: String, path: String): String
-    external fun convertFile(srcPath: String, dstPath: String): String
+    init { System.loadLibrary("oaiof_android") }
+    external fun embeddedUi(assets: android.content.res.AssetManager): ByteArray
+    external fun load(path: ByteArray): ByteArray
+    external fun save(html: ByteArray, source: ByteArray, destination: ByteArray): ByteArray
 }
 
 class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
-    private var pendingHtmlToSave: String = ""
-    private var pendingReqId: String = ""
-    private var pendingTargetUriMap = mutableMapOf<String, Uri>()
-
-    private val openDocLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-        val uri = res.data?.data ?: return@registerForActivityResult
-        if (res.resultCode != Activity.RESULT_OK) return@registerForActivityResult
-        val name = queryDisplayName(uri) ?: "document.docx"
-        val cacheFile = File(cacheDir, name)
-        contentResolver.openInputStream(uri)?.use { input ->
-            cacheFile.outputStream().use { output -> input.copyTo(output) }
-        }
-        val html = NativeBridge.loadFileToHtml(cacheFile.absolutePath)
-        if (!html.startsWith("__ERR__:")) {
-            pendingTargetUriMap[cacheFile.absolutePath] = uri
-            runJs("window.oaiofHost.openDocument(${JSONObject.quote(cacheFile.absolutePath)}, ${JSONObject.quote(name)}, ${JSONObject.quote(html)});")
+    private val io = Executors.newSingleThreadExecutor()
+    private val workspace by lazy { File(cacheDir, "oaiof-" + java.util.UUID.randomUUID()) }
+    private fun workingFile(ext: String): File {
+        check(workspace.isDirectory || workspace.mkdir()) { "无法创建工作目录" }
+        require(ext.matches(Regex("[.][a-zA-Z0-9]{1,12}"))) { "文件扩展名无效" }
+        return File(workspace, java.util.UUID.randomUUID().toString() + ext)
+    }
+    private data class Document(val local: File, val uri: Uri, val title: String)
+    private data class Save(val id: String, val html: String, val source: Document?,
+                            val title: String, val ext: String, val copy: Boolean)
+    private val documents = mutableMapOf<String, Document>()
+    private var picking: Save? = null
+    private fun quote(s: String) = JSONObject.quote(s)
+    private fun js(code: String) {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) webView.evaluateJavascript("window.oaiofHost.$code", null)
         }
     }
 
-    private val createDocLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-        val uri = res.data?.data ?: return@registerForActivityResult
-        if (res.resultCode != Activity.RESULT_OK) return@registerForActivityResult
-        val name = queryDisplayName(uri) ?: "document.docx"
-        val cacheFile = File(cacheDir, name)
-        val err = NativeBridge.saveHtmlToFile(pendingHtmlToSave, cacheFile.absolutePath)
-        if (err.isEmpty()) {
-            contentResolver.openOutputStream(uri)?.use { out ->
-                cacheFile.inputStream().use { inp -> inp.copyTo(out) }
-            }
-            pendingTargetUriMap[cacheFile.absolutePath] = uri
-            runJs("window.oaiofHost.onFileSaved(${JSONObject.quote(pendingReqId)}, ${JSONObject.quote(cacheFile.absolutePath)}, ${JSONObject.quote(name)}, true, '');")
-        } else {
-            runJs("window.oaiofHost.onFileSaved(${JSONObject.quote(pendingReqId)}, '', '', false, ${JSONObject.quote(err)});")
+    private fun displayName(uri: Uri): String? {
+        return contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use {
+            val i = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (i >= 0 && it.moveToFirst()) it.getString(i) else null
         }
+    }
+
+    private val openPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        io.execute {
+            runCatching {
+                val title = displayName(uri) ?: uri.lastPathSegment ?: error("无法确定文件名")
+                val ext = title.substringAfterLast('.', "").lowercase()
+                require(ext.matches(Regex("[a-z0-9]{1,12}"))) { "文件缺少可识别的扩展名" }
+                val file = workingFile(".$ext")
+                requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                    file.outputStream().use { input.copyTo(it) }
+                }
+                val html = NativeBridge.load(file.path.toByteArray()).decodeToString()
+                if (html.startsWith("__ERR__:")) error(html.removePrefix("__ERR__:"))
+                runOnUiThread {
+                    documents[file.path] = Document(file,uri,title)
+                    js("openDocument(${quote(file.path)}, ${quote(title)}, ${quote(html)})")
+                }
+            }.onFailure { js("showError(${quote(it.message ?: "打开失败")})") }
+        }
+    }
+
+    private fun copyToProvider(file: File, uri: Uri) {
+        requireNotNull(contentResolver.openOutputStream(uri, "wt")) { "无法打开写入流" }.use { out ->
+            file.inputStream().use { it.copyTo(out) }
+            out.flush()
+        }
+    }
+
+    private fun persist(request: Save, uri: Uri) = io.execute {
+        val id = quote(request.id)
+        runCatching {
+            val title = displayName(uri) ?: request.title
+            require(title.endsWith(request.ext, ignoreCase = true)) { "请选择 ${request.ext} 扩展名" }
+            val file = workingFile(request.ext)
+            // Keep the last known good snapshot until both serialization and
+            // the provider's output stream (including close) have succeeded.
+            val source = request.source
+            val err = NativeBridge.save(request.html.toByteArray(),
+                (source?.local?.path ?: "").toByteArray(),file.path.toByteArray()).decodeToString()
+            check(err.isEmpty()) { err }
+            try {
+                copyToProvider(file,uri)
+            } catch (failure: Exception) {
+                if (source != null && source.uri == uri) runCatching { copyToProvider(source.local,uri) }
+                throw failure
+            }
+            runOnUiThread {
+                if (!request.copy) documents[file.path] = Document(file,uri,title)
+                js("onFileSaved($id, ${quote(file.path)}, ${quote(title)}, true, '')")
+            }
+            if (request.copy) file.delete()
+        }.onFailure {
+            js("onFileSaved($id, '', '', false, ${quote(it.message ?: "保存失败")})")
+        }
+    }
+
+    private val savePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val request = picking ?: return@registerForActivityResult
+        picking = null
+        val uri = res.data?.data
+        if (uri == null || res.resultCode != RESULT_OK) js("onSaveCancelled(${quote(request.id)})")
+        else persist(request,uri)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -74,75 +123,63 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(JsBridge(), "oaiofAndroid")
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
-                runJs("window.oaiofHost.setPlatformLabel('Android WebView');")
+                js("setPlatformLabel('Android WebView')")
             }
         }
         setContentView(webView)
-        webView.loadDataWithBaseURL("file:///android_asset/", NativeBridge.getEmbeddedUiHtml(), "text/html", "UTF-8", null)
+        webView.loadDataWithBaseURL("file:///android_asset/", NativeBridge.embeddedUi(assets).decodeToString(),
+            "text/html", "UTF-8", null)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { js("requestClose()") }
+        })
     }
 
-    private fun runJs(script: String) {
-        runOnUiThread { webView.evaluateJavascript(script, null) }
-    }
-
-    private fun queryDisplayName(uri: Uri): String? {
-        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && cursor.moveToFirst()) return cursor.getString(idx)
-        }
-        return uri.lastPathSegment
+    override fun onDestroy() {
+        io.execute { workspace.deleteRecursively() }
+        io.shutdown()
+        webView.destroy()
+        super.onDestroy()
     }
 
     inner class JsBridge {
         @JavascriptInterface
         fun postMessage(rawJson: String) {
             val obj = JSONObject(rawJson)
-            val action = obj.optString("action")
-            val reqId = obj.optString("reqId")
             runOnUiThread {
-                when (action) {
-                    "openDialog" -> {
-                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                            addCategory(Intent.CATEGORY_OPENABLE)
-                            type = "*/*"
-                        }
-                        openDocLauncher.launch(intent)
-                    }
+                when (obj.optString("action")) {
+                    "closeWindow" -> finish()
+                    "openDialog" -> openPicker.launch(arrayOf("*/*"))
                     "saveFile" -> {
                         val path = obj.optString("path")
-                        val html = obj.optString("html")
-                        val title = obj.optString("title", "document")
-                        val forcedExt = obj.optString("forcedExt", "")
-                        val isSaveAs = obj.optBoolean("isSaveAs", false)
-                        if (path.isNotEmpty() && !isSaveAs && pendingTargetUriMap.containsKey(path)) {
-                            val err = NativeBridge.saveHtmlToFile(html, path)
-                            if (err.isEmpty()) {
-                                pendingTargetUriMap[path]?.let { uri ->
-                                    contentResolver.openOutputStream(uri)?.use { out ->
-                                        File(path).inputStream().use { inp -> inp.copyTo(out) }
-                                    }
-                                }
-                                runJs("window.oaiofHost.onFileSaved(${JSONObject.quote(reqId)}, ${JSONObject.quote(path)}, ${JSONObject.quote(title)}, true, '');")
-                            } else {
-                                runJs("window.oaiofHost.onFileSaved(${JSONObject.quote(reqId)}, '', '', false, ${JSONObject.quote(err)});")
-                            }
-                        } else {
-                            pendingHtmlToSave = html
-                            pendingReqId = reqId
-                            val base = File(title).nameWithoutExtension.ifEmpty { "document" }
-                            val ext = forcedExt.ifEmpty { ".docx" }
-                            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        val id = obj.optString("reqId")
+                        val source = documents[path]
+                        if (path.isNotEmpty() && source == null) {
+                            js("onFileSaved(${quote(id)}, '', '', false, '请重新打开源文件')")
+                            return@runOnUiThread
+                        }
+                        val ext = if (source != null && !obj.optBoolean("isSaveAs")) {
+                            "." + source.local.extension
+                        } else obj.optString("forcedExt").ifEmpty {
+                            source?.local?.extension?.let { ".$it" } ?: ".docx"
+                        }
+                        val title = File(obj.optString("title")).nameWithoutExtension.ifEmpty { "document" } + ext
+                        val req = Save(id,obj.optString("html"),source,title,ext,obj.optBoolean("exportCopy"))
+                        if (source != null && !obj.optBoolean("isSaveAs") && !req.copy) {
+                            persist(req,source.uri)
+                        } else if (picking == null) {
+                            picking = req
+                            savePicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                                 addCategory(Intent.CATEGORY_OPENABLE)
                                 type = "*/*"
-                                putExtra(Intent.EXTRA_TITLE, "$base$ext")
-                            }
-                            createDocLauncher.launch(intent)
-                        }
+                                putExtra(Intent.EXTRA_TITLE,title)
+                            })
+                        } else js("onSaveCancelled(${quote(id)})")
                     }
                     "exportPdf" -> {
-                        val pm = getSystemService(Context.PRINT_SERVICE) as PrintManager
-                        val adapter = webView.createPrintDocumentAdapter("oaiof_document")
-                        pm.print("oaiof Document", adapter, PrintAttributes.Builder().build())
+                        val pm = getSystemService(PRINT_SERVICE) as android.print.PrintManager
+                        val title = obj.optString("title").ifEmpty { "oaiof" }
+                        pm.print(title,webView.createPrintDocumentAdapter(title),
+                            android.print.PrintAttributes.Builder().build())
                     }
                 }
             }

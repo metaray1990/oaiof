@@ -1,18 +1,20 @@
 plugins {
-    id("com.android.application") version "8.5.0"
+    id("com.android.application") version "8.5.1"
     id("org.jetbrains.kotlin.android") version "1.9.24"
 }
 
 android {
     namespace = "com.oaiof.app"
     compileSdk = 34
+    buildToolsVersion = "35.0.0"
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "com.oaiof.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 6
+        versionName = "0.3.3"
 
         externalNativeBuild {
             cmake {
@@ -69,4 +71,15 @@ android {
 
 dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
+}
+
+android.sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/oaiof-notices"))
+tasks.configureEach {
+    if (name == "mergeDebugAssets" || name == "mergeReleaseAssets") {
+        val variantName = name.removePrefix("merge").removeSuffix("Assets")
+        dependsOn(tasks.matching {
+            it.name == "configureCMake${variantName}[arm64-v8a]" ||
+                (variantName == "Release" && it.name == "configureCMakeRelWithDebInfo[arm64-v8a]")
+        })
+    }
 }
